@@ -25,6 +25,10 @@ const demoEntities = [
   { firstName: 'Hugo', lastName: 'Garcia', entityType: 'training', groupName: 'Formation premiers secours', email: 'hugo.garcia@presencehub.demo' },
   { firstName: 'Aïcha', lastName: 'Koné', entityType: 'training', groupName: 'Formation premiers secours', email: 'aicha.kone@presencehub.demo' }
 ];
+const workspaceDefinitions = [
+  { code: 'etablissement-demo', name: 'Établissement Démo', type: 'school' },
+  { code: 'centre-formation-demo', name: 'Centre de formation Démo', type: 'training_center' }
+];
 
 const statuses = ['present', 'present', 'present', 'late', 'absent', 'excused'];
 
@@ -45,7 +49,7 @@ async function seed() {
   const adminPasswordHash = await bcrypt.hash(adminPassword, 10);
   const admin = await prisma.user.upsert({
     where: { email: adminEmail },
-    update: {},
+    update: { role: 'admin', workspaceId: null },
     create: {
       name: process.env.ADMIN_NAME || 'Sophie Laurent',
       email: adminEmail,
@@ -54,17 +58,34 @@ async function seed() {
     }
   });
 
+  const workspaces = new Map();
+  for (const data of workspaceDefinitions) {
+    const workspace = await prisma.workspace.upsert({
+      where: { code: data.code },
+      update: { name: data.name, type: data.type, active: true },
+      create: data
+    });
+    workspaces.set(data.type, workspace);
+  }
+  const schoolWorkspace = workspaces.get('school');
+  const trainingWorkspace = workspaces.get('training_center');
+
   const demoUserEmail = 'user@presencehub.local';
   const demoUserHash = await bcrypt.hash(process.env.DEMO_USER_PASSWORD || 'user123', 10);
   await prisma.user.upsert({
     where: { email: demoUserEmail },
-    update: { name: 'Utilisateur Démo', passwordHash: demoUserHash, role: 'user' },
+    update: { name: 'Utilisateur Démo', passwordHash: demoUserHash, role: 'user', workspaceId: schoolWorkspace.id },
     create: {
       name: 'Utilisateur Démo',
       email: demoUserEmail,
       passwordHash: demoUserHash,
-      role: 'user'
+      role: 'user',
+      workspaceId: schoolWorkspace.id
     }
+  });
+  await prisma.user.updateMany({
+    where: { role: 'user', workspaceId: null },
+    data: { workspaceId: schoolWorkspace.id }
   });
 
   const uniqueGroups = new Map();
@@ -83,12 +104,24 @@ async function seed() {
   }
   const groups = new Map();
   for (const data of uniqueGroups.values()) {
-    const group = await prisma.group.upsert({
-      where: { code: data.code },
-      update: { name: data.name, entityType: data.entityType, academicYear: data.academicYear, active: true },
-      create: data
-    });
+    const workspace = data.entityType === 'training' ? trainingWorkspace : schoolWorkspace;
+    const code = `w${workspace.id}-${data.code}`.slice(0, 120);
+    const legacy = await prisma.group.findUnique({ where: { code: data.code } });
+    const group = legacy
+      ? await prisma.group.update({
+          where: { id: legacy.id },
+          data: { ...data, code, workspaceId: workspace.id, active: true }
+        })
+      : await prisma.group.upsert({
+          where: { code },
+          update: { ...data, workspaceId: workspace.id, active: true },
+          create: { ...data, code, workspaceId: workspace.id }
+        });
     groups.set(`${group.entityType}:${group.name}`, group);
+  }
+  for (const [entityType, workspace] of [['student', schoolWorkspace], ['staff', schoolWorkspace], ['training', trainingWorkspace]]) {
+    await prisma.group.updateMany({ where: { workspaceId: null, entityType }, data: { workspaceId: workspace.id } });
+    await prisma.entity.updateMany({ where: { workspaceId: null, entityType }, data: { workspaceId: workspace.id } });
   }
 
   const entities = [];
@@ -96,8 +129,8 @@ async function seed() {
     const group = groups.get(`${data.entityType}:${data.groupName}`);
     const existing = await prisma.entity.findFirst({ where: { email: data.email } });
     const entity = existing
-      ? await prisma.entity.update({ where: { id: existing.id }, data: { ...data, groupId: group.id, active: true } })
-      : await prisma.entity.create({ data: { ...data, groupId: group.id } });
+      ? await prisma.entity.update({ where: { id: existing.id }, data: { ...data, groupId: group.id, workspaceId: group.workspaceId, active: true } })
+      : await prisma.entity.create({ data: { ...data, groupId: group.id, workspaceId: group.workspaceId } });
     entities.push(entity);
   }
 
@@ -132,7 +165,7 @@ async function seed() {
     }
   }
 
-  console.log(`Seed terminé : ${entities.length} entités, 2 comptes et ${attendanceCount} pointages sur 7 jours.`);
+  console.log(`Seed terminé : ${workspaceDefinitions.length} espaces, ${entities.length} entités, 2 comptes et ${attendanceCount} pointages sur 7 jours.`);
   console.log(`Compte utilisateur démo : ${demoUserEmail} / DEMO_USER_PASSWORD.`);
 }
 

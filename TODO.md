@@ -8,7 +8,14 @@
 ## Authentification et rôles
 - [x] Permettre l’authentification des comptes administrateur et utilisateur.
 - [x] Autoriser l’administrateur à gérer les comptes utilisateurs.
-- [x] Restreindre les opérations sensibles selon le rôle connecté.
+- [x] Affecter chaque compte utilisateur à son espace; réserver la vue globale à l’administrateur.
+- [x] Restreindre les opérations sensibles selon le rôle connecté et l’espace affecté.
+
+## Espaces de gestion
+- [x] Séparer les espaces établissement scolaire et centre de formation.
+- [x] Rattacher chaque personne, groupe et compte utilisateur à son espace.
+- [x] Permettre à l’administrateur global de consulter tous les espaces et de sélectionner un espace.
+- [x] Isoler les listes, tableaux de bord, pointages et historiques côté API.
 
 ## Gestion des entités
 - [x] Gérer les fiches et listes des élèves.

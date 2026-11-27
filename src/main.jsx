@@ -16,8 +16,9 @@ const attendanceStatuses = [
 ];
 const navBase = [
   { id: 'dashboard', label: 'Tableau de bord', icon: 'grid' },
-  { id: 'presences', label: 'Présences', icon: 'check' },
-  ...entityTypes.map(({ id, label, icon }) => ({ id, label, icon })),
+  { id: 'presences', label: 'Présences', icon: 'check' }
+];
+const navReports = [
   { id: 'rapports', label: 'Rapports', icon: 'chart' }
 ];
 const groupLabel = (group) => entityTypes.find((type) => type.id === group.entityType)?.label || group.entityType;
@@ -67,6 +68,11 @@ async function api(path, { token, ...options } = {}) {
   return data;
 }
 
+function workspacePath(path, workspaceId) {
+  if (!workspaceId) return path;
+  return `${path}${path.includes('?') ? '&' : '?'}workspaceId=${encodeURIComponent(workspaceId)}`;
+}
+
 function Status({ value }) {
   const option = attendanceStatuses.find((status) => status.id === value);
   if (!option) return <span className="status status-unmarked"><i />Non pointé</span>;
@@ -96,7 +102,7 @@ function Login({ onLogin, theme, onToggleTheme }) {
   return <main className="login-shell"><button className="logout-button theme-toggle login-theme-toggle" onClick={onToggleTheme} aria-label={theme === 'light' ? 'Activer le mode sombre' : 'Activer le mode clair'}><Icon name={theme === 'light' ? 'moon' : 'sun'} size={16} />{theme === 'light' ? 'Mode sombre' : 'Mode clair'}</button><form className="login-card" onSubmit={submit}>
     <div className="brand login-brand"><span className="brand-mark">PH</span><span>Presence<span>Hub</span></span></div>
     <p className="panel-kicker">ESPACE DE GESTION</p><h1>Connexion</h1>
-    <p className="muted">Connectez-vous pour gérer les présences de votre établissement.</p>
+    <p className="muted">Connectez-vous pour gérer les présences de votre établissement ou centre de formation.</p>
     {error && <p className="form-error" role="alert">{error}</p>}
     <label className="form-field">Adresse email<input type="email" autoComplete="username" required value={email} onChange={(event) => setEmail(event.target.value)} /></label>
     <label className="form-field">Mot de passe<input type="password" autoComplete="current-password" required value={password} onChange={(event) => setPassword(event.target.value)} /></label>
@@ -113,20 +119,20 @@ function MetricCard({ label, value, tone, icon }) {
   return <div className="metric-card"><div className="metric-top"><span className={`metric-icon ${tone}`}><Icon name={icon} size={17} /></span></div><div className="metric-label">{label}</div><div className="metric-value-row"><strong>{value}</strong></div></div>;
 }
 
-function Dashboard({ token, onNavigate }) {
+function Dashboard({ token, onNavigate, workspaceId, workspace }) {
   const [summary, setSummary] = useState(null);
   const [error, setError] = useState('');
   const [date, setDate] = useState(localDate());
   useEffect(() => {
     let active = true;
-    api(`/api/dashboard?date=${date}`, { token }).then((nextSummary) => {
+    api(workspacePath(`/api/dashboard?date=${date}`, workspaceId), { token }).then((nextSummary) => {
       if (active) { setSummary(nextSummary); setError(''); }
     }).catch((requestError) => { if (active) setError(requestError.message); });
     return () => { active = false; };
-  }, [token, date]);
+  }, [token, date, workspaceId]);
 
   return <>
-    <PageHeader kicker="SUIVI QUOTIDIEN" title={<>Bonjour, <span>voici votre journée.</span></>} description="Vue d’ensemble des présences et des entités de votre établissement.">
+    <PageHeader kicker={workspace ? (workspace.type === 'school' ? 'ESPACE ÉTABLISSEMENT' : 'ESPACE CENTRE DE FORMATION') : 'VUE GLOBALE ADMINISTRATEUR'} title={<>Bonjour, <span>voici votre journée.</span></>} description={workspace ? `Suivi des présences — ${workspace.name}.` : 'Vue consolidée des espaces établissement et centre de formation.'}>
       <label className="date-filter">Date <input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label>
     </PageHeader>
     {error && <p className="form-error" role="alert">{error}</p>}
@@ -137,7 +143,7 @@ function Dashboard({ token, onNavigate }) {
       <MetricCard label="Taux de présence" value={summary ? `${summary.rate}%` : '—'} tone="violet" icon="grid" />
     </section>
     <section className="dashboard-grid">
-      {entityTypes.map((type) => <button className="panel category-card" key={type.id} onClick={() => onNavigate(type.id)}>
+      {entityTypes.filter((type) => !workspace || (workspace.type === 'school' ? type.id !== 'training' : type.id === 'training')).map((type) => <button className="panel category-card" key={type.id} onClick={() => onNavigate(type.id)}>
         <span className={`metric-icon ${type.tone}`}><Icon name={type.icon} size={18} /></span><span>{type.label}</span><strong>{summary?.byType?.[type.id] ?? '—'}</strong>
       </button>)}
       <button className="panel category-card" onClick={() => onNavigate('presences')}>
@@ -159,15 +165,15 @@ function Dashboard({ token, onNavigate }) {
       </div>
     </section>
     <section className="panel activity-panel"><div className="panel-heading"><div><p className="panel-kicker">ACTIVITÉ DU JOUR</p><h2>Derniers pointages</h2></div><button className="text-button" onClick={() => onNavigate('presences')}>Gérer les présences <Icon name="arrow" size={15} /></button></div>
-      <div className="table-wrap"><table><thead><tr><th>PERSONNE</th><th>CATÉGORIE</th><th>GROUPE / FONCTION</th><th>STATUT</th></tr></thead><tbody>
-        {(summary?.recent || []).map((row) => <tr key={row.id}><td><strong>{row.firstName} {row.lastName}</strong></td><td>{entityTypes.find((type) => type.id === row.entityType)?.label}</td><td>{row.groupName || '—'}</td><td><Status value={row.status} /></td></tr>)}
-        {!summary?.recent?.length && <tr><td colSpan="4" className="empty-row">Aucun pointage enregistré pour cette date.</td></tr>}
+      <div className="table-wrap"><table><thead><tr><th>PERSONNE</th><th>CATÉGORIE</th>{!workspace && <th>ESPACE</th>}<th>GROUPE / FONCTION</th><th>STATUT</th></tr></thead><tbody>
+        {(summary?.recent || []).map((row) => <tr key={row.id}><td><strong>{row.firstName} {row.lastName}</strong></td><td>{entityTypes.find((type) => type.id === row.entityType)?.label}</td>{!workspace && <td>{row.workspaceName || '—'}</td>}<td>{row.groupName || '—'}</td><td><Status value={row.status} /></td></tr>)}
+        {!summary?.recent?.length && <tr><td colSpan={!workspace ? 5 : 4} className="empty-row">Aucun pointage enregistré pour cette date.</td></tr>}
       </tbody></table></div>
     </section>
   </>;
 }
 
-function EntityManager({ type, token, user, notify }) {
+function EntityManager({ type, token, user, notify, workspaceId, workspaces }) {
   const [rows, setRows] = useState([]);
   const [groups, setGroups] = useState([]);
   const [query, setQuery] = useState('');
@@ -176,12 +182,13 @@ function EntityManager({ type, token, user, notify }) {
   const [details, setDetails] = useState(null);
   const [saving, setSaving] = useState(false);
   const selectedType = entityTypes.find((item) => item.id === type);
+  const showWorkspace = user.role === 'admin' && !workspaceId;
 
   async function refresh() {
     try {
       const [entities, availableGroups] = await Promise.all([
-        api(`/api/entities?type=${type}`, { token }),
-        api(`/api/groups?type=${type}`, { token })
+        api(workspacePath(`/api/entities?type=${type}`, workspaceId), { token }),
+        api(user.role === 'admin' ? `/api/groups?type=${type}` : workspacePath(`/api/groups?type=${type}`, workspaceId), { token })
       ]);
       setRows(entities);
       setGroups(availableGroups);
@@ -189,20 +196,31 @@ function EntityManager({ type, token, user, notify }) {
     }
     catch (requestError) { setError(requestError.message); }
   }
-  useEffect(() => { refresh(); }, [type, token]);
+  useEffect(() => { refresh(); }, [type, token, workspaceId]);
 
   const filtered = useMemo(() => rows.filter((row) => `${row.firstName} ${row.lastName} ${row.groupName || ''} ${row.email || ''}`.toLowerCase().includes(query.toLowerCase())), [rows, query]);
   function updateField(event) { setForm({ ...form, [event.target.name]: event.target.value }); }
 
   async function submit(event) {
     event.preventDefault();
+    if (!form?.id && !workspaceId) {
+      setError('Choisissez un espace dans la barre latérale avant de créer une fiche.');
+      return;
+    }
     setSaving(true);
     setError('');
     try {
       const editing = Boolean(form.id);
-      await api(editing ? `/api/entities/${form.id}` : '/api/entities', {
+      await api(workspacePath(editing ? `/api/entities/${form.id}` : '/api/entities', workspaceId), {
         token, method: editing ? 'PATCH' : 'POST',
-        body: JSON.stringify({ firstName: form.firstName, lastName: form.lastName, groupId: form.groupId ? Number(form.groupId) : null, email: form.email, entityType: type })
+        body: JSON.stringify({
+          firstName: form.firstName,
+          lastName: form.lastName,
+          groupId: form.groupId ? Number(form.groupId) : null,
+          email: form.email,
+          entityType: type,
+          workspaceId: Number(form.workspaceId || workspaceId)
+        })
       });
       setForm(null);
       await refresh();
@@ -214,48 +232,112 @@ function EntityManager({ type, token, user, notify }) {
   async function remove(row) {
     if (!window.confirm(`Désactiver ${row.firstName} ${row.lastName} ?`)) return;
     try {
-      await api(`/api/entities/${row.id}`, { token, method: 'DELETE' });
+      await api(workspacePath(`/api/entities/${row.id}`, workspaceId), { token, method: 'DELETE' });
       await refresh();
       notify('Entité désactivée.');
     } catch (requestError) { setError(requestError.message); }
   }
 
   async function showDetails(row) {
-    try { setDetails(await api(`/api/entities/${row.id}`, { token })); setError(''); }
+    try { setDetails(await api(workspacePath(`/api/entities/${row.id}`, workspaceId), { token })); setError(''); }
     catch (requestError) { setError(requestError.message); }
   }
 
   return <>
     <PageHeader kicker="ANNUAIRE" title={<>{selectedType.label} <span>.</span></>} description={`Consultez et gérez les fiches ${selectedType.singular}s.`}>
-      {user.role === 'admin' && <button className="button primary" onClick={() => setForm({ firstName: '', lastName: '', groupName: '', email: '' })}><Icon name="plus" size={17} /> Ajouter</button>}
+      {user.role === 'admin' && <button className="button primary" disabled={!workspaceId} title={!workspaceId ? 'Choisissez un espace avant de créer une fiche.' : ''} onClick={() => setForm({ firstName: '', lastName: '', groupName: '', email: '' })}><Icon name="plus" size={17} /> Ajouter</button>}
     </PageHeader>
     {error && <p className="form-error" role="alert">{error}</p>}
-    {details && <section className="panel entity-details"><div className="panel-heading"><div><p className="panel-kicker">FICHE ENTITÉ</p><h2>{details.firstName} {details.lastName}</h2></div><button className="link-button" onClick={() => setDetails(null)}>Fermer</button></div><div className="detail-grid"><span>Catégorie<strong>{selectedType.label}</strong></span><span>Classe / groupe<strong>{details.group?.name || details.groupName || 'Non renseigné'}</strong></span><span>Email<strong>{details.email || 'Non renseigné'}</strong></span><span>État<strong>{details.active ? 'Actif' : 'Désactivé'}</strong></span></div></section>}
+    {details && <section className="panel entity-details"><div className="panel-heading"><div><p className="panel-kicker">FICHE ENTITÉ</p><h2>{details.firstName} {details.lastName}</h2></div><button className="link-button" onClick={() => setDetails(null)}>Fermer</button></div><div className="detail-grid"><span>Catégorie<strong>{selectedType.label}</strong></span>{showWorkspace && <span>Espace<strong>{details.workspace?.name || 'Non renseigné'}</strong></span>}<span>Classe / groupe<strong>{details.group?.name || details.groupName || 'Non renseigné'}</strong></span><span>Email<strong>{details.email || 'Non renseigné'}</strong></span><span>État<strong>{details.active ? 'Actif' : 'Désactivé'}</strong></span></div></section>}
     {form && <form className="panel entity-form" onSubmit={submit}>
       <h2>{form.id ? 'Modifier une fiche' : 'Nouvelle fiche'}</h2>
       <label className="form-field">Prénom<input name="firstName" required value={form.firstName} onChange={updateField} /></label>
       <label className="form-field">Nom<input name="lastName" required value={form.lastName} onChange={updateField} /></label>
-      <label className="form-field">Classe / service / formation<select name="groupId" value={form.groupId || ''} onChange={updateField}><option value="">Aucun groupe</option>{groups.map((group) => <option value={group.id} key={group.id}>{group.name}{group.academicYear ? ` · ${group.academicYear}` : ''}</option>)}</select></label>
+      {user.role === 'admin' && <label className="form-field">Espace<select name="workspaceId" disabled={!form.id} value={form.workspaceId || workspaceId || ''} onChange={(event) => setForm({ ...form, workspaceId: event.target.value, groupId: '' })}><option value="">Choisir un espace</option>{workspaces.filter((workspace) => workspace.active && (type === 'training' ? workspace.type === 'training_center' : workspace.type === 'school')).map((workspace) => <option value={workspace.id} key={workspace.id}>{workspace.name}</option>)}</select></label>}
+      <label className="form-field">Classe / service / formation<select name="groupId" value={form.groupId || ''} onChange={updateField}><option value="">Aucun groupe</option>{groups.filter((group) => group.workspaceId === Number(form.workspaceId || workspaceId)).map((group) => <option value={group.id} key={group.id}>{group.name}{group.academicYear ? ` · ${group.academicYear}` : ''}</option>)}</select></label>
       <label className="form-field">Email<input name="email" type="email" value={form.email} onChange={updateField} /></label>
       <div className="form-actions"><button type="button" className="button secondary-button" onClick={() => setForm(null)}>Annuler</button><button className="button primary" disabled={saving}>{saving ? 'Enregistrement…' : 'Enregistrer'}</button></div>
     </form>}
     <section className="panel activity-panel"><div className="panel-heading"><div><p className="panel-kicker">LISTE</p><h2>{rows.length} fiche(s)</h2></div><label className="search-box small"><Icon name="search" size={16} /><input placeholder="Rechercher..." value={query} onChange={(event) => setQuery(event.target.value)} /></label></div>
-      <div className="table-wrap"><table><thead><tr><th>PERSONNE</th><th>GROUPE / FONCTION</th><th>EMAIL</th>{user.role === 'admin' && <th>ACTIONS</th>}</tr></thead><tbody>
-        {filtered.map((row) => <tr key={row.id}><td><button className="link-button" onClick={() => showDetails(row)}>{row.firstName} {row.lastName}</button></td><td>{row.group?.name || row.groupName || '—'}</td><td>{row.email || '—'}</td>{user.role === 'admin' && <td className="row-actions"><button className="link-button" onClick={() => setForm({ ...row, groupId: row.groupId ? String(row.groupId) : '' })}>Modifier</button><button className="link-button danger-link" onClick={() => remove(row)}>Désactiver</button></td>}</tr>)}
-        {!filtered.length && <tr><td colSpan={user.role === 'admin' ? 4 : 3} className="empty-row">Aucune fiche trouvée.</td></tr>}
+      <div className="table-wrap"><table><thead><tr><th>PERSONNE</th>{showWorkspace && <th>ESPACE</th>}<th>GROUPE / FONCTION</th><th>EMAIL</th>{user.role === 'admin' && <th>ACTIONS</th>}</tr></thead><tbody>
+        {filtered.map((row) => <tr key={row.id}><td><button className="link-button" onClick={() => showDetails(row)}>{row.firstName} {row.lastName}</button></td>{showWorkspace && <td>{row.workspace?.name || '—'}</td>}<td>{row.group?.name || row.groupName || '—'}</td><td>{row.email || '—'}</td>{user.role === 'admin' && <td className="row-actions"><button className="link-button" onClick={() => setForm({ ...row, groupId: row.groupId ? String(row.groupId) : '' })}>Modifier</button><button className="link-button danger-link" onClick={() => remove(row)}>Désactiver</button></td>}</tr>)}
+        {!filtered.length && <tr><td colSpan={(user.role === 'admin' ? 4 : 3) + (showWorkspace ? 1 : 0)} className="empty-row">Aucune fiche trouvée.</td></tr>}
       </tbody></table></div>
     </section>
   </>;
 }
 
-function GroupManager({ token, notify }) {
+function GroupManager({ token, notify, workspaceId, workspace }) {
   const [groups, setGroups] = useState([]);
-  const [form, setForm] = useState(null);
+  const [form, setForm] = useState(() => ({ name: '', entityType: workspace?.type === 'training_center' ? 'training' : 'student', academicYear: '', description: '' }));
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
 
   async function refresh() {
-    try { setGroups(await api('/api/groups', { token })); setError(''); }
+    try { setGroups(await api(workspacePath('/api/groups', workspaceId), { token })); setError(''); }
+    catch (requestError) { setError(requestError.message); }
+  }
+  useEffect(() => { refresh(); }, [token, workspaceId]);
+
+  async function submit(event) {
+    event.preventDefault();
+    if (!form?.id && !workspaceId) {
+      setError('Choisissez un espace dans la barre latérale avant de créer un groupe.');
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const editing = Boolean(form.id);
+      const body = { name: form.name, academicYear: form.academicYear, description: form.description, workspaceId: workspaceId ? Number(workspaceId) : null };
+      if (!editing) body.entityType = form.entityType;
+      await api(workspacePath(editing ? `/api/groups/${form.id}` : '/api/groups', workspaceId), {
+        token, method: editing ? 'PATCH' : 'POST', body: JSON.stringify(body)
+      });
+      setForm({ name: '', entityType: workspace?.type === 'training_center' ? 'training' : 'student', academicYear: '', description: '' });
+      await refresh();
+      notify(editing ? 'Groupe modifié.' : 'Classe ou groupe créé.');
+    } catch (requestError) { setError(requestError.message); }
+    finally { setSaving(false); }
+  }
+
+  async function deactivate(group) {
+    if (!window.confirm(`Désactiver « ${group.name} » ?`)) return;
+    try {
+      await api(workspacePath(`/api/groups/${group.id}`, workspaceId), { token, method: 'DELETE' });
+      await refresh();
+      notify('Groupe désactivé.');
+    } catch (requestError) { setError(requestError.message); }
+  }
+
+  return <>
+    <PageHeader kicker="STRUCTURE DES ESPACES" title={<>Classes & <span>groupes.</span></>} description="Les groupes restent rattachés à leur établissement ou centre de formation." />
+    {error && <p className="form-error" role="alert">{error}</p>}
+    <form className="panel entity-form" onSubmit={submit}>
+      <h2>{form?.id ? 'Modifier le groupe' : 'Créer une classe ou un groupe'}</h2>
+      <label className="form-field">Nom<input required maxLength="120" value={form?.name || ''} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
+      <label className="form-field">Catégorie<select disabled={Boolean(form?.id)} value={form?.entityType || (workspace?.type === 'training_center' ? 'training' : 'student')} onChange={(event) => setForm({ ...form, entityType: event.target.value })}>{entityTypes.filter((type) => !workspace || (workspace.type === 'school' ? type.id !== 'training' : type.id === 'training')).map((type) => <option value={type.id} key={type.id}>{type.label}</option>)}</select></label>
+      <label className="form-field">Année scolaire (facultatif)<input maxLength="20" placeholder="2026-2027" value={form?.academicYear || ''} onChange={(event) => setForm({ ...form, academicYear: event.target.value })} /></label>
+      <label className="form-field">Description (facultatif)<input maxLength="255" value={form?.description || ''} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label>
+      <div className="form-actions">{form?.id && <button type="button" className="button secondary-button" onClick={() => setForm({ name: '', entityType: workspace?.type === 'training_center' ? 'training' : 'student', academicYear: '', description: '' })}>Annuler</button>}<button className="button primary" disabled={saving || (!form?.id && !workspaceId)}>{saving ? 'Enregistrement…' : form?.id ? 'Enregistrer' : 'Créer'}</button></div>
+    </form>
+    <section className="panel activity-panel"><div className="panel-heading"><div><p className="panel-kicker">STRUCTURE ACTIVE</p><h2>{groups.length} classe(s) / groupe(s)</h2></div></div>
+      <div className="table-wrap"><table><thead><tr><th>NOM</th>{!workspace && <th>ESPACE</th>}<th>CATÉGORIE</th><th>ANNÉE</th><th>PERSONNES</th><th>ACTIONS</th></tr></thead><tbody>
+        {groups.map((group) => <tr key={group.id}><td><strong>{group.name}</strong>{group.description && <span className="secondary block">{group.description}</span>}</td>{!workspace && <td>{group.workspace?.name || '—'}</td>}<td>{groupLabel(group)}</td><td>{group.academicYear || '—'}</td><td>{group._count?.entities ?? 0}</td><td className="row-actions"><button className="link-button" onClick={() => setForm({ ...group })}>Modifier</button><button className="link-button danger-link" onClick={() => deactivate(group)}>Désactiver</button></td></tr>)}
+        {!groups.length && <tr><td className="empty-row" colSpan={!workspace ? 6 : 5}>Aucune classe ou groupe défini.</td></tr>}
+      </tbody></table></div>
+    </section>
+  </>;
+}
+
+function WorkspaceManager({ token, notify, onRefresh }) {
+  const [workspaces, setWorkspaces] = useState([]);
+  const [form, setForm] = useState({ name: '', type: 'school' });
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  async function refresh() {
+    try { setWorkspaces(await api('/api/workspaces', { token })); setError(''); }
     catch (requestError) { setError(requestError.message); }
   }
   useEffect(() => { refresh(); }, [token]);
@@ -266,48 +348,48 @@ function GroupManager({ token, notify }) {
     setError('');
     try {
       const editing = Boolean(form.id);
-      const body = { name: form.name, academicYear: form.academicYear, description: form.description };
-      if (!editing) body.entityType = form.entityType;
-      await api(editing ? `/api/groups/${form.id}` : '/api/groups', {
-        token, method: editing ? 'PATCH' : 'POST', body: JSON.stringify(body)
+      await api(editing ? `/api/workspaces/${form.id}` : '/api/workspaces', {
+        token,
+        method: editing ? 'PATCH' : 'POST',
+        body: JSON.stringify(editing ? { name: form.name } : form)
       });
-      setForm(null);
+      setForm({ name: '', type: 'school' });
       await refresh();
-      notify(editing ? 'Groupe modifié.' : 'Classe ou groupe créé.');
+      await onRefresh();
+      notify(editing ? 'Espace modifié.' : 'Espace créé.');
     } catch (requestError) { setError(requestError.message); }
     finally { setSaving(false); }
   }
 
-  async function deactivate(group) {
-    if (!window.confirm(`Désactiver « ${group.name} » ?`)) return;
+  async function toggleActive(workspace) {
+    const active = !workspace.active;
+    if (active && !window.confirm(`Réactiver « ${workspace.name} » ?`)) return;
+    if (!active && !window.confirm(`Désactiver « ${workspace.name} » ?`)) return;
     try {
-      await api(`/api/groups/${group.id}`, { token, method: 'DELETE' });
+      await api(`/api/workspaces/${workspace.id}`, { token, method: 'PATCH', body: JSON.stringify({ active }) });
       await refresh();
-      notify('Groupe désactivé.');
+      await onRefresh();
+      notify(active ? 'Espace réactivé.' : 'Espace désactivé.');
     } catch (requestError) { setError(requestError.message); }
   }
 
   return <>
-    <PageHeader kicker="STRUCTURE DE L’ÉTABLISSEMENT" title={<>Classes & <span>groupes.</span></>} description="Organisez les élèves en classes, le personnel en services et les participants en groupes de formation." />
+    <PageHeader kicker="ADMINISTRATION GLOBALE" title={<>Espaces de <span>gestion.</span></>} description="Séparez les données des établissements scolaires et des centres de formation." />
     {error && <p className="form-error" role="alert">{error}</p>}
     <form className="panel entity-form" onSubmit={submit}>
-      <h2>{form?.id ? 'Modifier le groupe' : 'Créer une classe ou un groupe'}</h2>
-      <label className="form-field">Nom<input required maxLength="120" value={form?.name || ''} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
-      <label className="form-field">Catégorie<select disabled={Boolean(form?.id)} value={form?.entityType || 'student'} onChange={(event) => setForm({ ...form, entityType: event.target.value })}>{entityTypes.map((type) => <option value={type.id} key={type.id}>{type.label}</option>)}</select></label>
-      <label className="form-field">Année scolaire (facultatif)<input maxLength="20" placeholder="2026-2027" value={form?.academicYear || ''} onChange={(event) => setForm({ ...form, academicYear: event.target.value })} /></label>
-      <label className="form-field">Description (facultatif)<input maxLength="255" value={form?.description || ''} onChange={(event) => setForm({ ...form, description: event.target.value })} /></label>
-      <div className="form-actions">{form?.id && <button type="button" className="button secondary-button" onClick={() => setForm(null)}>Annuler</button>}<button className="button primary" disabled={saving}>{saving ? 'Enregistrement…' : form?.id ? 'Enregistrer' : 'Créer'}</button></div>
+      <h2>{form.id ? 'Renommer un espace' : 'Créer un espace'}</h2>
+      <label className="form-field">Nom de l’espace<input required maxLength="120" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
+      <label className="form-field">Type d’espace<select disabled={Boolean(form.id)} value={form.type} onChange={(event) => setForm({ ...form, type: event.target.value })}><option value="school">Établissement scolaire</option><option value="training_center">Centre de formation</option></select></label>
+      <div className="form-actions">{form.id && <button type="button" className="button secondary-button" onClick={() => setForm({ name: '', type: 'school' })}>Annuler</button>}<button className="button primary" disabled={saving}>{saving ? 'Enregistrement…' : form.id ? 'Enregistrer' : 'Créer'}</button></div>
     </form>
-    <section className="panel activity-panel"><div className="panel-heading"><div><p className="panel-kicker">STRUCTURE ACTIVE</p><h2>{groups.length} classe(s) / groupe(s)</h2></div></div>
-      <div className="table-wrap"><table><thead><tr><th>NOM</th><th>CATÉGORIE</th><th>ANNÉE</th><th>PERSONNES</th><th>ACTIONS</th></tr></thead><tbody>
-        {groups.map((group) => <tr key={group.id}><td><strong>{group.name}</strong>{group.description && <span className="secondary block">{group.description}</span>}</td><td>{groupLabel(group)}</td><td>{group.academicYear || '—'}</td><td>{group._count?.entities ?? 0}</td><td className="row-actions"><button className="link-button" onClick={() => setForm({ ...group })}>Modifier</button><button className="link-button danger-link" onClick={() => deactivate(group)}>Désactiver</button></td></tr>)}
-        {!groups.length && <tr><td className="empty-row" colSpan="5">Aucune classe ou groupe défini.</td></tr>}
-      </tbody></table></div>
-    </section>
+    <section className="panel activity-panel"><div className="panel-heading"><div><p className="panel-kicker">ESPACES PERSISTÉS</p><h2>{workspaces.length} espace(s)</h2></div></div><div className="table-wrap"><table><thead><tr><th>ESPACE</th><th>TYPE</th><th>COMPTES UTILISATEURS</th><th>PERSONNES</th><th>ÉTAT</th><th>ACTIONS</th></tr></thead><tbody>
+      {workspaces.map((workspace) => <tr key={workspace.id}><td><strong>{workspace.name}</strong></td><td>{workspace.type === 'school' ? 'Établissement scolaire' : 'Centre de formation'}</td><td>{workspace._count?.users ?? 0}</td><td>{workspace._count?.entities ?? 0}</td><td>{workspace.active ? 'Actif' : 'Inactif'}</td><td className="row-actions"><button className="link-button" onClick={() => setForm({ ...workspace })}>Renommer</button><button className="link-button" onClick={() => toggleActive(workspace)}>{workspace.active ? 'Désactiver' : 'Réactiver'}</button></td></tr>)}
+      {!workspaces.length && <tr><td className="empty-row" colSpan="6">Aucun espace défini.</td></tr>}
+    </tbody></table></div></section>
   </>;
 }
 
-function Attendance({ token, notify }) {
+function Attendance({ token, notify, workspaceId, workspace }) {
   const [date, setDate] = useState(localDate());
   const [type, setType] = useState('all');
   const [groupFilter, setGroupFilter] = useState('all');
@@ -319,12 +401,13 @@ function Attendance({ token, notify }) {
 
   async function refresh() {
     try {
-      const result = await api(`/api/attendance?date=${date}`, { token });
+      const result = await api(workspacePath(`/api/attendance?date=${date}`, workspaceId), { token });
       setRows(result.rows.map((row) => ({ ...row, draftStatus: row.status || '', draftNote: row.note || '' })));
       setError('');
     } catch (requestError) { setError(requestError.message); }
   }
-  useEffect(() => { refresh(); }, [date, token]);
+  useEffect(() => { refresh();   }, [date, token, workspaceId]);
+  useEffect(() => { setType('all'); setGroupFilter('all'); setStatusFilter('all'); }, [workspaceId]);
 
   const categoryRows = type === 'all' ? rows : rows.filter((row) => row.entityType === type);
   const groups = useMemo(() => {
@@ -345,7 +428,7 @@ function Attendance({ token, notify }) {
     if (!row.draftStatus) { setError('Choisissez un statut avant d’enregistrer.'); return; }
     setSavingId(row.id);
     try {
-      await api('/api/attendance', { token, method: 'POST', body: JSON.stringify({ entityId: row.id, date, status: row.draftStatus, note: row.draftNote }) });
+      await api(workspacePath('/api/attendance', workspaceId), { token, method: 'POST', body: JSON.stringify({ entityId: row.id, date, status: row.draftStatus, note: row.draftNote }) });
       await refresh();
       notify(`Présence enregistrée pour ${row.firstName} ${row.lastName}.`);
     } catch (requestError) { setError(requestError.message); }
@@ -364,7 +447,7 @@ function Attendance({ token, notify }) {
   }
 
   return <>
-    <PageHeader kicker="SUIVI QUOTIDIEN" title={<>Gestion des <span>présences.</span></>} description="Choisissez la population à pointer, puis affinez par groupe ou formation.">
+    <PageHeader kicker={workspace ? (workspace.type === 'school' ? 'PRÉSENCES DE L’ÉTABLISSEMENT' : 'PRÉSENCES DU CENTRE DE FORMATION') : 'PRÉSENCES — VUE GLOBALE'} title={<>Gestion des <span>présences.</span></>} description="Choisissez la population à pointer, puis affinez par groupe ou formation.">
       <button className="button secondary-button" onClick={exportCsv}><Icon name="download" size={16} /> Exporter CSV</button>
     </PageHeader>
     {error && <p className="form-error" role="alert">{error}</p>}
@@ -372,7 +455,7 @@ function Attendance({ token, notify }) {
       <button className={`panel category-choice ${type === 'all' ? 'selected' : ''}`} onClick={() => { setType('all'); setGroupFilter('all'); }}>
         <span className="metric-icon cyan"><Icon name="grid" size={18} /></span><span className="category-choice-copy"><strong>Toutes les catégories</strong><small>Vue complète de l’établissement</small></span><b>{rows.length}</b>
       </button>
-      {entityTypes.map((item) => {
+      {entityTypes.filter((item) => !workspace || (workspace.type === 'school' ? item.id !== 'training' : item.id === 'training')).map((item) => {
         const count = rows.filter((row) => row.entityType === item.id).length;
         return <button key={item.id} className={`panel category-choice ${type === item.id ? 'selected' : ''}`} onClick={() => { setType(item.id); setGroupFilter('all'); }}>
           <span className={`metric-icon ${item.tone}`}><Icon name={item.icon} size={18} /></span><span className="category-choice-copy"><strong>{item.label}</strong><small>Choisir cette catégorie</small></span><b>{count}</b>
@@ -393,11 +476,17 @@ function Attendance({ token, notify }) {
 
 function UserManager({ token, notify }) {
   const [users, setUsers] = useState([]);
-  const emptyForm = { name: '', email: '', password: '', role: 'user' };
+  const [workspaces, setWorkspaces] = useState([]);
+  const emptyForm = { name: '', email: '', password: '', role: 'user', workspaceId: '' };
   const [form, setForm] = useState(emptyForm);
   const [error, setError] = useState('');
   async function refresh() {
-    try { setUsers(await api('/api/users', { token })); setError(''); }
+    try {
+      const [nextUsers, nextWorkspaces] = await Promise.all([api('/api/users', { token }), api('/api/workspaces', { token })]);
+      setUsers(nextUsers);
+      setWorkspaces(nextWorkspaces.filter((workspace) => workspace.active));
+      setError('');
+    }
     catch (requestError) { setError(requestError.message); }
   }
   useEffect(() => { refresh(); }, [token]);
@@ -405,7 +494,7 @@ function UserManager({ token, notify }) {
     event.preventDefault();
     try {
       const editing = Boolean(form.id);
-      const body = { name: form.name, email: form.email, role: form.role };
+      const body = { name: form.name, email: form.email, role: form.role, workspaceId: form.role === 'user' ? Number(form.workspaceId) : null };
       if (form.password) body.password = form.password;
       await api(editing ? `/api/users/${form.id}` : '/api/users', {
         token, method: editing ? 'PATCH' : 'POST', body: JSON.stringify(editing ? body : { ...body, password: form.password })
@@ -430,14 +519,15 @@ function UserManager({ token, notify }) {
       <label className="form-field">Nom complet<input required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} /></label>
       <label className="form-field">Email<input type="email" required value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} /></label>
       <label className="form-field">{form.id ? 'Nouveau mot de passe (facultatif)' : 'Mot de passe (8 caractères minimum)'}<input type="password" minLength="8" required={!form.id} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} /></label>
-      <label className="form-field">Rôle<select value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value })}><option value="user">Utilisateur</option><option value="admin">Administrateur</option></select></label>
+      <label className="form-field">Rôle<select value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value, workspaceId: event.target.value === 'admin' ? '' : form.workspaceId })}><option value="user">Utilisateur d’un espace</option><option value="admin">Administrateur global</option></select></label>
+      {form.role === 'user' && <label className="form-field">Espace autorisé<select required value={form.workspaceId || ''} onChange={(event) => setForm({ ...form, workspaceId: event.target.value })}><option value="">Choisir un espace</option>{workspaces.map((workspace) => <option value={workspace.id} key={workspace.id}>{workspace.name}</option>)}</select></label>}
       <div className="form-actions">{form.id && <button type="button" className="button secondary-button" onClick={() => setForm(emptyForm)}>Annuler</button>}<button className="button primary">{form.id ? 'Enregistrer' : 'Créer le compte'}</button></div>
     </form>
-    <section className="panel activity-panel"><div className="panel-heading"><div><p className="panel-kicker">COMPTES</p><h2>{users.length} utilisateur(s)</h2></div></div><div className="table-wrap"><table><thead><tr><th>NOM</th><th>EMAIL</th><th>RÔLE</th><th>ACTIONS</th></tr></thead><tbody>{users.map((user) => <tr key={user.id}><td><strong>{user.name}</strong></td><td>{user.email}</td><td>{user.role === 'admin' ? 'Administrateur' : 'Utilisateur'}</td><td className="row-actions"><button className="link-button" onClick={() => setForm({ ...user, password: '' })}>Modifier</button><button className="link-button danger-link" onClick={() => remove(user)}>Supprimer</button></td></tr>)}</tbody></table></div></section>
+    <section className="panel activity-panel"><div className="panel-heading"><div><p className="panel-kicker">COMPTES</p><h2>{users.length} utilisateur(s)</h2></div></div><div className="table-wrap"><table><thead><tr><th>NOM</th><th>EMAIL</th><th>RÔLE</th><th>ESPACE</th><th>ACTIONS</th></tr></thead><tbody>{users.map((user) => <tr key={user.id}><td><strong>{user.name}</strong></td><td>{user.email}</td><td>{user.role === 'admin' ? 'Administrateur global' : 'Utilisateur'}</td><td>{user.workspace?.name || 'Tous les espaces'}</td><td className="row-actions"><button className="link-button" onClick={() => setForm({ ...user, workspaceId: user.workspaceId || '', password: '' })}>Modifier</button><button className="link-button danger-link" onClick={() => remove(user)}>Supprimer</button></td></tr>)}</tbody></table></div></section>
   </>;
 }
 
-function Reports({ token }) {
+function Reports({ token, workspaceId, workspace }) {
   const [from, setFrom] = useState(() => dateOffset(localDate(), -6));
   const [to, setTo] = useState(localDate());
   const [type, setType] = useState('all');
@@ -448,20 +538,21 @@ function Reports({ token }) {
   const [total, setTotal] = useState(0);
   const pageSize = 50;
   useEffect(() => {
-    api(`/api/attendance/history?${new URLSearchParams({ from, to, type, status, page: String(page), limit: String(pageSize) })}`, { token })
+    api(workspacePath(`/api/attendance/history?${new URLSearchParams({ from, to, type, status, page: String(page), limit: String(pageSize) })}`, workspaceId), { token })
       .then((data) => { setRows(data.rows); setTotal(data.total); setError(''); })
       .catch((requestError) => { setError(requestError.message); setRows([]); setTotal(0); });
-  }, [from, to, type, status, page, token]);
+  }, [from, to, type, status, page, token, workspaceId]);
+  useEffect(() => { setType('all'); setPage(1); }, [workspaceId]);
   async function download() {
     try {
       const params = { from, to, type, status, page: '1', limit: '100' };
-      const firstPage = await api(`/api/attendance/history?${new URLSearchParams(params)}`, { token });
+      const firstPage = await api(workspacePath(`/api/attendance/history?${new URLSearchParams(params)}`, workspaceId), { token });
       const allRows = [...firstPage.rows];
       for (let currentPage = 2; currentPage <= firstPage.pages; currentPage += 1) {
-        const pageResult = await api(`/api/attendance/history?${new URLSearchParams({ ...params, page: String(currentPage) })}`, { token });
+        const pageResult = await api(workspacePath(`/api/attendance/history?${new URLSearchParams({ ...params, page: String(currentPage) })}`, workspaceId), { token });
         allRows.push(...pageResult.rows);
       }
-      const lines = [['Prénom', 'Nom', 'Type', 'Groupe / fonction', 'Date', 'Statut', 'Note'], ...allRows.map((row) => [row.entity.firstName, row.entity.lastName, row.entity.entityType, row.entity.groupName || '', row.date, row.status, row.note])];
+      const lines = [['Prénom', 'Nom', 'Espace', 'Type', 'Groupe / fonction', 'Date', 'Statut', 'Note'], ...allRows.map((row) => [row.entity.firstName, row.entity.lastName, row.entity.workspace?.name || '', row.entity.entityType, row.entity.groupName || '', row.date, row.status, row.note])];
       const csv = lines.map((line) => line.map((value) => `"${String(value).replaceAll('"', '""')}"`).join(';')).join('\n');
       const link = document.createElement('a');
       link.href = URL.createObjectURL(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8' }));
@@ -474,18 +565,18 @@ function Reports({ token }) {
   }
   const changeFilter = (setter) => (event) => { setter(event.target.value); setPage(1); };
   return <>
-    <PageHeader kicker="EXPORT & HISTORIQUE" title={<>Rapports de <span>présence.</span></>} description="Consultez les pointages par date et exportez-les au format CSV.">
+    <PageHeader kicker={workspace ? workspace.name : 'TOUS LES ESPACES'} title={<>Rapports de <span>présence.</span></>} description="Consultez les pointages par date et exportez-les au format CSV.">
       <button className="button primary" onClick={download}><Icon name="download" size={16} /> Exporter CSV</button>
     </PageHeader>
     {error && <p className="form-error" role="alert">{error}</p>}
     <section className="panel activity-panel"><div className="attendance-toolbar">
       <label className="date-filter">Du <input type="date" value={from} max={to} onChange={changeFilter(setFrom)} /></label>
       <label className="date-filter">Au <input type="date" value={to} min={from} onChange={changeFilter(setTo)} /></label>
-      <select className="filter-select" value={type} onChange={changeFilter(setType)}><option value="all">Toutes les catégories</option>{entityTypes.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}</select>
+      <select className="filter-select" value={type} onChange={changeFilter(setType)}><option value="all">Toutes les catégories</option>{entityTypes.filter((item) => !workspace || (workspace.type === 'school' ? item.id !== 'training' : item.id === 'training')).map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}</select>
       <select className="filter-select" value={status} onChange={changeFilter(setStatus)}><option value="all">Tous les statuts</option>{attendanceStatuses.map((item) => <option value={item.id} key={item.id}>{item.label}</option>)}</select>
       <strong>{total} résultat(s)</strong>
     </div>
-      <div className="table-wrap"><table><thead><tr><th>DATE</th><th>PERSONNE</th><th>CATÉGORIE</th><th>GROUPE / FONCTION</th><th>STATUT</th><th>NOTE</th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td>{row.date}</td><td><strong>{row.entity.firstName} {row.entity.lastName}</strong></td><td>{entityTypes.find((item) => item.id === row.entity.entityType)?.label}</td><td>{row.entity.groupName || '—'}</td><td><Status value={row.status} /></td><td>{row.note || '—'}</td></tr>)}{!rows.length && <tr><td className="empty-row" colSpan="6">Aucun pointage pour ces filtres.</td></tr>}</tbody></table></div>
+      <div className="table-wrap"><table><thead><tr><th>DATE</th><th>PERSONNE</th>{!workspace && <th>ESPACE</th>}<th>CATÉGORIE</th><th>GROUPE / FONCTION</th><th>STATUT</th><th>NOTE</th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}><td>{row.date}</td><td><strong>{row.entity.firstName} {row.entity.lastName}</strong></td>{!workspace && <td>{row.entity.workspace?.name || '—'}</td>}<td>{entityTypes.find((item) => item.id === row.entity.entityType)?.label}</td><td>{row.entity.groupName || '—'}</td><td><Status value={row.status} /></td><td>{row.note || '—'}</td></tr>)}{!rows.length && <tr><td className="empty-row" colSpan={!workspace ? 7 : 6}>Aucun pointage pour ces filtres.</td></tr>}</tbody></table></div>
       <div className="table-footer"><span>Page {page} · {Math.ceil(total / pageSize)} page(s)</span><div className="pagination"><button disabled={page <= 1} onClick={() => setPage((current) => current - 1)}>‹</button><button className="current">{page}</button><button disabled={page >= Math.ceil(total / pageSize)} onClick={() => setPage((current) => current + 1)}>›</button></div></div>
     </section>
   </>;
@@ -495,10 +586,22 @@ function App() {
   const [token, setToken] = useState(() => localStorage.getItem('presencehub-token'));
   const [user, setUser] = useState(null);
   const [active, setActive] = useState('dashboard');
+  const [workspaces, setWorkspaces] = useState([]);
+  const [workspaceId, setWorkspaceId] = useState('');
   const [theme, setTheme] = useState(() => localStorage.getItem('presencehub-theme') === 'light' ? 'light' : 'dark');
   const [toast, setToast] = useState('');
   const [authLoading, setAuthLoading] = useState(Boolean(token));
   const notify = (message) => { setToast(message); window.setTimeout(() => setToast(''), 2600); };
+
+  async function refreshWorkspaces() {
+    if (!token) return;
+    const nextWorkspaces = await api('/api/workspaces', { token });
+    setWorkspaces(nextWorkspaces);
+    if (user?.role === 'admin' && workspaceId && !nextWorkspaces.some((workspace) => workspace.active && String(workspace.id) === workspaceId)) {
+      setWorkspaceId('');
+      setActive('dashboard');
+    }
+  }
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -507,44 +610,81 @@ function App() {
 
   useEffect(() => {
     if (!token) { setAuthLoading(false); return; }
-    api('/api/auth/me', { token }).then(({ user: currentUser }) => setUser(currentUser)).catch(() => {
+    api('/api/auth/me', { token }).then(({ user: currentUser }) => {
+      setUser(currentUser);
+      setWorkspaceId(currentUser.role === 'admin' ? '' : String(currentUser.workspaceId || ''));
+    }).catch(() => {
       localStorage.removeItem('presencehub-token');
       setToken(null);
       setUser(null);
     }).finally(() => setAuthLoading(false));
-  }, []);
+  }, [token]);
+
+  useEffect(() => {
+    if (!token || !user) { setWorkspaces([]); return; }
+    refreshWorkspaces().catch((requestError) => notify(requestError.message));
+  }, [token, user]);
 
   function onLogin(result) {
     localStorage.setItem('presencehub-token', result.token);
     setToken(result.token);
     setUser(result.user);
+    setWorkspaceId(result.user.role === 'admin' ? '' : String(result.user.workspaceId || ''));
+    setActive('dashboard');
   }
   function logout() {
     localStorage.removeItem('presencehub-token');
     setToken(null);
     setUser(null);
+    setWorkspaces([]);
+    setWorkspaceId('');
     setActive('dashboard');
   }
 
   if (authLoading) return <main className="login-shell"><p className="muted">Vérification de la session…</p></main>;
   if (!token || !user) return <Login onLogin={onLogin} theme={theme} onToggleTheme={() => setTheme((current) => current === 'light' ? 'dark' : 'light')} />;
-  const nav = user.role === 'admin' ? [...navBase, { id: 'groupes', label: 'Classes & groupes', icon: 'users' }, { id: 'utilisateurs', label: 'Utilisateurs', icon: 'users' }] : navBase;
+  const selectedWorkspace = user.role === 'admin'
+    ? workspaces.find((workspace) => String(workspace.id) === workspaceId) || null
+    : user.workspace || workspaces[0] || null;
+  const scopedWorkspaceId = user.role === 'admin' ? workspaceId : String(user.workspaceId || '');
+  const availableTypes = entityTypes.filter((type) =>
+    !selectedWorkspace || (selectedWorkspace.type === 'school' ? type.id !== 'training' : type.id === 'training')
+  );
+  const nav = [
+    ...navBase,
+    ...(availableTypes.some((type) => type.id !== 'training') ? [
+      { id: 'nav-school', label: 'ÉTABLISSEMENT', section: true },
+      ...availableTypes.filter((type) => type.id !== 'training').map(({ id, label, icon }) => ({ id, label, icon }))
+    ] : []),
+    ...(availableTypes.some((type) => type.id === 'training') ? [
+      { id: 'nav-training', label: 'CENTRE DE FORMATION', section: true },
+      ...availableTypes.filter((type) => type.id === 'training').map(({ id, label, icon }) => ({ id, label, icon }))
+    ] : []),
+    ...navReports,
+    ...(user.role === 'admin' ? [
+      { id: 'nav-admin', label: 'ADMINISTRATION', section: true },
+      { id: 'espaces', label: 'Espaces de gestion', icon: 'grid' },
+      { id: 'groupes', label: 'Classes & groupes', icon: 'users' },
+      { id: 'utilisateurs', label: 'Utilisateurs', icon: 'users' }
+    ] : [])
+  ];
   const selectedEntityType = entityTypes.find((item) => item.id === active);
   let content;
-  if (active === 'dashboard') content = <Dashboard token={token} onNavigate={setActive} />;
-  else if (active === 'presences') content = <Attendance token={token} notify={notify} />;
-  else if (selectedEntityType) content = <EntityManager type={active} token={token} user={user} notify={notify} />;
-  else if (active === 'groupes' && user.role === 'admin') content = <GroupManager token={token} notify={notify} />;
+  if (active === 'dashboard') content = <Dashboard token={token} onNavigate={setActive} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
+  else if (active === 'presences') content = <Attendance token={token} notify={notify} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
+  else if (selectedEntityType && availableTypes.some((type) => type.id === active)) content = <EntityManager type={active} token={token} user={user} notify={notify} workspaceId={scopedWorkspaceId} workspaces={workspaces} />;
+  else if (active === 'espaces' && user.role === 'admin') content = <WorkspaceManager token={token} notify={notify} onRefresh={refreshWorkspaces} />;
+  else if (active === 'groupes' && user.role === 'admin') content = <GroupManager token={token} notify={notify} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
   else if (active === 'utilisateurs' && user.role === 'admin') content = <UserManager token={token} notify={notify} />;
-  else if (active === 'rapports') content = <Reports token={token} />;
-  else content = <Dashboard token={token} onNavigate={setActive} />;
+  else if (active === 'rapports') content = <Reports token={token} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
+  else content = <Dashboard token={token} onNavigate={setActive} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
 
   return <div className="app-shell"><aside className="sidebar">
     <div className="brand"><span className="brand-mark">PH</span><span>Presence<span>Hub</span></span></div>
-    <div className="workspace"><span className="workspace-dot" /><div><strong>Établissement</strong><small>{user.role === 'admin' ? 'Vue administrateur' : 'Vue utilisateur'}</small></div></div>
-    <nav>{nav.map((item) => <button key={item.id} className={active === item.id ? 'nav-item active' : 'nav-item'} onClick={() => setActive(item.id)}><Icon name={item.icon} size={18} /><span>{item.label}</span></button>)}</nav>
+    <div className="workspace"><span className="workspace-dot" /><div>{user.role === 'admin' ? <><small>Espace de travail</small><select className="workspace-select" value={workspaceId} onChange={(event) => { setWorkspaceId(event.target.value); setActive('dashboard'); }}><option value="">Tous les espaces</option>{workspaces.filter((workspace) => workspace.active).map((workspace) => <option value={workspace.id} key={workspace.id}>{workspace.name}</option>)}</select></> : <><strong>{selectedWorkspace?.name || 'Espace non attribué'}</strong><small>{selectedWorkspace?.type === 'training_center' ? 'Centre de formation' : 'Établissement scolaire'}</small></>}</div></div>
+    <nav>{nav.map((item) => item.section ? <p className="nav-section" key={item.id}>{item.label}</p> : <button key={item.id} className={active === item.id ? 'nav-item active' : 'nav-item'} onClick={() => setActive(item.id)}><Icon name={item.icon} size={18} /><span>{item.label}</span></button>)}</nav>
     <div className="sidebar-bottom"><button className="profile" onClick={logout}><span className="avatar profile-avatar">{user.name.split(/\s+/).map((part) => part[0]).slice(0, 2).join('').toUpperCase()}</span><span><strong>{user.name}</strong><small>{user.role === 'admin' ? 'Administrateur' : 'Utilisateur'}</small></span><Icon name="logout" size={16} /></button></div>
-  </aside><main className="main"><header className="topbar"><div className="breadcrumb"><span>PresenceHub</span><b>/</b><strong>{nav.find((item) => item.id === active)?.label}</strong></div><div className="top-actions"><span className="top-date">{new Date().toLocaleDateString('fr-FR', { dateStyle: 'long' })}</span><button className="logout-button theme-toggle" onClick={() => setTheme((current) => current === 'light' ? 'dark' : 'light')} aria-label={theme === 'light' ? 'Activer le mode sombre' : 'Activer le mode clair'}><Icon name={theme === 'light' ? 'moon' : 'sun'} size={16} />{theme === 'light' ? 'Mode sombre' : 'Mode clair'}</button><button className="logout-button" onClick={logout}><Icon name="logout" size={16} /> Déconnexion</button></div></header><div className="content">{content}</div></main>{toast && <div className="toast"><span className="toast-check">✓</span>{toast}</div>}</div>;
+  </aside><main className="main"><header className="topbar"><div className="breadcrumb"><span>PresenceHub</span><b>/</b><strong>{nav.find((item) => item.id === active)?.label || 'Tableau de bord'}</strong></div><div className="top-actions"><span className="top-date">{new Date().toLocaleDateString('fr-FR', { dateStyle: 'long' })}</span><button className="logout-button theme-toggle" onClick={() => setTheme((current) => current === 'light' ? 'dark' : 'light')} aria-label={theme === 'light' ? 'Activer le mode sombre' : 'Activer le mode clair'}><Icon name={theme === 'light' ? 'moon' : 'sun'} size={16} />{theme === 'light' ? 'Mode sombre' : 'Mode clair'}</button><button className="logout-button" onClick={logout}><Icon name="logout" size={16} /> Déconnexion</button></div></header><div className="content">{content}</div></main>{toast && <div className="toast"><span className="toast-check">✓</span>{toast}</div>}</div>;
 }
 
 createRoot(document.getElementById('root')).render(<App />);

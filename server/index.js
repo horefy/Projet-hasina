@@ -11,29 +11,35 @@ const jwtSecret = process.env.JWT_SECRET || 'presencehub-development-secret';
 app.use(cors());
 app.use(express.json({ limit: '32kb' }));
 
+const demoWorkspaces = [
+  { id: 1, code: 'etablissement-demo', name: 'Établissement Démo', type: 'school', active: true },
+  { id: 2, code: 'centre-formation-demo', name: 'Centre de formation Démo', type: 'training_center', active: true }
+];
 const demoEntities = [
-  { id: 1, firstName: 'Amina', lastName: 'Diallo', entityType: 'student', groupName: 'Terminale S', email: 'amina@example.local', active: true },
-  { id: 2, firstName: 'Thomas', lastName: 'Bernard', entityType: 'student', groupName: '2nde A', email: 'thomas@example.local', active: true },
-  { id: 3, firstName: 'Nadia', lastName: 'Martin', entityType: 'staff', groupName: 'Enseignante · Mathématiques', email: 'nadia@example.local', active: true },
-  { id: 4, firstName: 'Karim', lastName: 'Ouedraogo', entityType: 'training', groupName: 'Formation Excel avancé', email: 'karim@example.local', active: true }
+  { id: 1, firstName: 'Amina', lastName: 'Diallo', entityType: 'student', groupName: 'Terminale S', email: 'amina@example.local', workspaceId: 1, active: true },
+  { id: 2, firstName: 'Thomas', lastName: 'Bernard', entityType: 'student', groupName: '2nde A', email: 'thomas@example.local', workspaceId: 1, active: true },
+  { id: 3, firstName: 'Nadia', lastName: 'Martin', entityType: 'staff', groupName: 'Enseignante · Mathématiques', email: 'nadia@example.local', workspaceId: 1, active: true },
+  { id: 4, firstName: 'Karim', lastName: 'Ouedraogo', entityType: 'training', groupName: 'Formation Excel avancé', email: 'karim@example.local', workspaceId: 2, active: true }
 ];
 const demoGroupNames = [...new Set(demoEntities.map((entity) => `${entity.entityType}:${entity.groupName}`))];
 const demoGroups = demoGroupNames.map((value, index) => {
   const [entityType, name] = value.split(':');
   const code = `${entityType}-${name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
-  return { id: index + 1, code, name, entityType, academicYear: entityType === 'student' ? '2026-2027' : null, description: '', active: true };
+  const workspaceId = entityType === 'training' ? 2 : 1;
+  return { id: index + 1, code, name, entityType, academicYear: entityType === 'student' ? '2026-2027' : null, description: '', workspaceId, active: true };
 });
 for (const entity of demoEntities) {
   entity.groupId = demoGroups.find((group) => group.entityType === entity.entityType && group.name === entity.groupName)?.id || null;
 }
 const demoUsers = [
   { id: 1, name: 'Sophie Laurent', email: 'admin@presencehub.local', passwordHash: null, role: 'admin' },
-  { id: 2, name: 'Utilisateur Démo', email: 'user@presencehub.local', passwordHash: null, role: 'user' }
+  { id: 2, name: 'Utilisateur Démo', email: 'user@presencehub.local', passwordHash: null, role: 'user', workspaceId: 1 }
 ];
 const demoAttendance = new Map();
 let nextEntityId = 5;
 let nextUserId = 3;
 let nextGroupId = demoGroups.length + 1;
+let nextWorkspaceId = demoWorkspaces.length + 1;
 const databaseUrl = process.env.DATABASE_URL || (
   process.env.MYSQL_HOST
     ? `mysql://${encodeURIComponent(process.env.MYSQL_USER || '')}:${encodeURIComponent(process.env.MYSQL_PASSWORD || '')}@${process.env.MYSQL_HOST}:${Number(process.env.MYSQL_PORT || 3306)}/${encodeURIComponent(process.env.MYSQL_DATABASE || 'presencehub')}`
@@ -41,7 +47,21 @@ const databaseUrl = process.env.DATABASE_URL || (
 );
 const database = databaseUrl ? new PrismaClient({ datasources: { db: { url: databaseUrl } } }) : null;
 
-const publicUser = (user) => ({ id: user.id, name: user.name, email: user.email, role: user.role });
+const publicWorkspace = (workspace) => workspace && ({
+  id: workspace.id,
+  code: workspace.code,
+  name: workspace.name,
+  type: workspace.type,
+  active: workspace.active
+});
+const publicUser = (user) => ({
+  id: user.id,
+  name: user.name,
+  email: user.email,
+  role: user.role,
+  workspaceId: user.workspaceId ?? null,
+  workspace: publicWorkspace(user.workspace || demoWorkspaces.find((workspace) => workspace.id === user.workspaceId))
+});
 const getDay = (value) => {
   const date = value || new Date().toISOString().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
@@ -49,8 +69,10 @@ const getDay = (value) => {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date ? date : null;
 };
 const entityTypes = ['student', 'staff', 'training'];
+const workspaceTypes = ['school', 'training_center'];
 const attendanceStatuses = ['present', 'late', 'absent', 'excused'];
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const workspaceTypeForEntity = (entityType) => entityType === 'training' ? 'training_center' : 'school';
 const groupCode = (entityType, name, academicYear) => {
   const slug = name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   const year = academicYear ? `-${academicYear.replace(/[^a-zA-Z0-9]+/g, '-')}` : '';
@@ -58,7 +80,30 @@ const groupCode = (entityType, name, academicYear) => {
 };
 
 async function findUserByEmail(email) {
-  return database ? database.user.findUnique({ where: { email } }) : demoUsers.find((user) => user.email === email);
+  return database ? database.user.findUnique({ where: { email }, include: { workspace: true } }) : demoUsers.find((user) => user.email === email);
+}
+
+function workspaceFilter(req) {
+  if (req.user.role !== 'admin') {
+    return Number.isInteger(req.user.workspaceId) ? { workspaceId: req.user.workspaceId } : { workspaceId: -1 };
+  }
+  const requested = req.query.workspaceId;
+  if (!requested || requested === 'all') return {};
+  const id = Number(requested);
+  return Number.isInteger(id) && id > 0 ? { workspaceId: id } : { workspaceId: -1 };
+}
+
+function targetWorkspaceId(req) {
+  if (req.user.role !== 'admin') return req.user.workspaceId;
+  const value = req.body?.workspaceId ?? req.query.workspaceId;
+  const id = Number(value);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
+async function findWorkspace(id, activeOnly = true) {
+  if (!Number.isInteger(id) || id < 1) return null;
+  if (database) return database.workspace.findFirst({ where: { id, ...(activeOnly ? { active: true } : {}) } });
+  return demoWorkspaces.find((workspace) => workspace.id === id && (!activeOnly || workspace.active)) || null;
 }
 
 function authenticate(req, res, next) {
@@ -76,9 +121,13 @@ function authenticate(req, res, next) {
 async function loadCurrentUser(req, res, next) {
   try {
     const user = database
-      ? await database.user.findUnique({ where: { id: Number(req.auth.id) } })
+      ? await database.user.findUnique({ where: { id: Number(req.auth.id) }, include: { workspace: true } })
       : demoUsers.find((candidate) => candidate.id === Number(req.auth.id));
     if (!user) return res.status(401).json({ message: 'Compte introuvable.' });
+    if (user.role !== 'admin') {
+      const workspace = user.workspace || await findWorkspace(user.workspaceId);
+      if (!workspace || !workspace.active) return res.status(403).json({ message: 'Votre compte n’est associé à aucun espace actif. Contactez un administrateur.' });
+    }
     req.user = user;
     return next();
   } catch (error) {
@@ -91,7 +140,98 @@ function requireAdmin(req, res, next) {
   return next();
 }
 
+async function validateWorkspaceSelection(req, res, next) {
+  if (req.user.role !== 'admin' || req.query.workspaceId === undefined || req.query.workspaceId === 'all') return next();
+  const id = Number(req.query.workspaceId);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant d’espace invalide.' });
+  try {
+    if (!await findWorkspace(id)) return res.status(404).json({ message: 'Espace introuvable ou inactif.' });
+    return next();
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de vérifier l’espace sélectionné.', detail: error.message });
+  }
+}
+
 app.get('/api/health', (_req, res) => res.json({ ok: true, database: Boolean(database), service: 'presencehub-api' }));
+
+app.get('/api/workspaces', authenticate, loadCurrentUser, async (req, res) => {
+  try {
+    if (req.user.role !== 'admin') {
+      const workspace = req.user.workspaceId ? await findWorkspace(req.user.workspaceId) : null;
+      return res.json(workspace ? [publicWorkspace(workspace)] : []);
+    }
+    const workspaces = database
+      ? await database.workspace.findMany({ include: { _count: { select: { users: true, entities: true } } }, orderBy: [{ type: 'asc' }, { name: 'asc' }] })
+      : demoWorkspaces.map((workspace) => ({
+          ...workspace,
+          _count: {
+            users: demoUsers.filter((user) => user.workspaceId === workspace.id).length,
+            entities: demoEntities.filter((entity) => entity.workspaceId === workspace.id).length
+          }
+        }));
+    return res.json(workspaces);
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger les espaces de gestion.', detail: error.message });
+  }
+});
+
+app.post('/api/workspaces', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const type = req.body?.type;
+  if (!name || name.length > 120 || !workspaceTypes.includes(type)) {
+    return res.status(400).json({ message: 'Nom et type d’espace valides requis.' });
+  }
+  const code = name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 70);
+  try {
+    const workspace = database
+      ? await database.workspace.create({ data: { code, name, type } })
+      : { id: nextWorkspaceId++, code: `${code}-${Date.now()}`, name, type, active: true };
+    if (!database) demoWorkspaces.push(workspace);
+    return res.status(201).json(publicWorkspace(workspace));
+  } catch (error) {
+    if (error.code === 'P2002' || !database && demoWorkspaces.some((workspace) => workspace.code === code)) {
+      return res.status(409).json({ message: 'Un espace portant ce nom existe déjà.' });
+    }
+    return res.status(500).json({ message: 'Impossible de créer cet espace.', detail: error.message });
+  }
+});
+
+app.patch('/api/workspaces/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant d’espace invalide.' });
+  const updates = {};
+  if (req.body?.name !== undefined) {
+    if (typeof req.body.name !== 'string' || !req.body.name.trim() || req.body.name.trim().length > 120) {
+      return res.status(400).json({ message: 'Nom d’espace invalide.' });
+    }
+    updates.name = req.body.name.trim();
+    updates.code = updates.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 70);
+  }
+  if (req.body?.active !== undefined) {
+    if (typeof req.body.active !== 'boolean') return res.status(400).json({ message: 'État d’espace invalide.' });
+    updates.active = req.body.active;
+  }
+  if (!Object.keys(updates).length) return res.status(400).json({ message: 'Aucune modification fournie.' });
+  try {
+    const workspace = database
+      ? await database.workspace.findUnique({ where: { id } })
+      : demoWorkspaces.find((candidate) => candidate.id === id);
+    if (!workspace) return res.status(404).json({ message: 'Espace introuvable.' });
+    if (updates.active === false) {
+      const users = database
+        ? await database.user.count({ where: { workspaceId: id, role: 'user' } })
+        : demoUsers.filter((user) => user.workspaceId === id && user.role === 'user').length;
+      if (users) return res.status(409).json({ message: 'Réaffectez les comptes utilisateurs avant de désactiver cet espace.' });
+    }
+    const updated = database
+      ? await database.workspace.update({ where: { id }, data: updates })
+      : Object.assign(workspace, updates);
+    return res.json(publicWorkspace(updated));
+  } catch (error) {
+    if (error.code === 'P2002') return res.status(409).json({ message: 'Un espace portant déjà ce nom existe.' });
+    return res.status(500).json({ message: 'Impossible de modifier cet espace.', detail: error.message });
+  }
+});
 
 app.post('/api/auth/login', async (req, res) => {
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
@@ -112,14 +252,15 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.get('/api/auth/me', authenticate, loadCurrentUser, (req, res) => res.json({ user: publicUser(req.user) }));
 
-app.get('/api/entities', authenticate, loadCurrentUser, async (req, res) => {
-  const where = { active: true };
+app.get('/api/entities', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const where = { active: true, ...workspaceFilter(req) };
   if (req.query.type && !entityTypes.includes(req.query.type)) return res.status(400).json({ message: 'Catégorie d’entité invalide.' });
   if (req.query.type) where.entityType = req.query.type;
   try {
     const entities = database
-      ? await database.entity.findMany({ where, include: { group: true }, orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }] })
-      : demoEntities.filter((entity) => entity.active && (!where.entityType || entity.entityType === where.entityType));
+      ? await database.entity.findMany({ where, include: { group: true, workspace: true }, orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }] })
+      : demoEntities.filter((entity) => entity.active && (!where.entityType || entity.entityType === where.entityType))
+        .map((entity) => ({ ...entity, workspace: demoWorkspaces.find((workspace) => workspace.id === entity.workspaceId) || null }));
     return res.json(entities.map((entity) => ({
       ...entity,
       groupName: entity.group?.name || entity.groupName || null
@@ -129,22 +270,26 @@ app.get('/api/entities', authenticate, loadCurrentUser, async (req, res) => {
   }
 });
 
-app.get('/api/groups', authenticate, loadCurrentUser, async (req, res) => {
+app.get('/api/groups', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
   const type = req.query.type || null;
   if (type && !entityTypes.includes(type)) return res.status(400).json({ message: 'Catégorie de groupe invalide.' });
-  const where = { active: true, ...(type ? { entityType: type } : {}) };
+  const where = { active: true, ...workspaceFilter(req), ...(type ? { entityType: type } : {}) };
   try {
     const groups = database
-      ? await database.group.findMany({ where, include: { _count: { select: { entities: true } } }, orderBy: [{ entityType: 'asc' }, { name: 'asc' }] })
+      ? await database.group.findMany({ where, include: { workspace: true, _count: { select: { entities: true } } }, orderBy: [{ entityType: 'asc' }, { name: 'asc' }] })
       : demoGroups.filter((group) => group.active && (!type || group.entityType === type))
-        .map((group) => ({ ...group, _count: { entities: demoEntities.filter((entity) => entity.groupId === group.id && entity.active).length } }));
+        .map((group) => ({
+          ...group,
+          workspace: demoWorkspaces.find((workspace) => workspace.id === group.workspaceId) || null,
+          _count: { entities: demoEntities.filter((entity) => entity.groupId === group.id && entity.active).length }
+        }));
     return res.json(groups);
   } catch (error) {
     return res.status(500).json({ message: 'Impossible de charger les classes, services et formations.', detail: error.message });
   }
 });
 
-app.post('/api/groups', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+app.post('/api/groups', authenticate, loadCurrentUser, validateWorkspaceSelection, requireAdmin, async (req, res) => {
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   const entityType = req.body?.entityType;
   const academicYear = typeof req.body?.academicYear === 'string' ? req.body.academicYear.trim() || null : null;
@@ -156,11 +301,16 @@ app.post('/api/groups', authenticate, loadCurrentUser, requireAdmin, async (req,
       (description && description.length > 255)) {
     return res.status(400).json({ message: 'Nom, catégorie, année scolaire ou description invalide.' });
   }
-  const code = groupCode(entityType, name, academicYear);
+  const workspaceId = targetWorkspaceId(req);
+  const code = workspaceId ? `w${workspaceId}-${groupCode(entityType, name, academicYear)}`.slice(0, 120) : '';
   try {
+    const workspace = await findWorkspace(workspaceId);
+    if (!workspace || workspace.type !== workspaceTypeForEntity(entityType)) {
+      return res.status(400).json({ message: 'Sélectionnez un espace actif compatible avec cette catégorie.' });
+    }
     const group = database
-      ? await database.group.create({ data: { code, name, entityType, academicYear, description } })
-      : { id: nextGroupId++, code, name, entityType, academicYear, description, active: true, _count: { entities: 0 } };
+      ? await database.group.create({ data: { code, name, entityType, academicYear, description, workspaceId } })
+      : { id: nextGroupId++, code, name, entityType, academicYear, description, workspaceId, active: true, _count: { entities: 0 } };
     if (!database) demoGroups.push(group);
     return res.status(201).json(group);
   } catch (error) {
@@ -171,7 +321,7 @@ app.post('/api/groups', authenticate, loadCurrentUser, requireAdmin, async (req,
   }
 });
 
-app.patch('/api/groups/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+app.patch('/api/groups/:id', authenticate, loadCurrentUser, validateWorkspaceSelection, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
   const updates = {};
@@ -196,12 +346,12 @@ app.patch('/api/groups/:id', authenticate, loadCurrentUser, requireAdmin, async 
   if (!Object.keys(updates).length) return res.status(400).json({ message: 'Aucune modification fournie.' });
   try {
     const group = database
-      ? await database.group.findUnique({ where: { id } })
-      : demoGroups.find((candidate) => candidate.id === id);
+      ? await database.group.findFirst({ where: { id, ...workspaceFilter(req) } })
+      : demoGroups.find((candidate) => candidate.id === id && (Object.keys(workspaceFilter(req)).length === 0 || candidate.workspaceId === workspaceFilter(req).workspaceId));
     if (!group || !group.active) return res.status(404).json({ message: 'Groupe introuvable ou inactif.' });
     const nextName = updates.name || group.name;
     const nextYear = Object.hasOwn(updates, 'academicYear') ? updates.academicYear : group.academicYear;
-    updates.code = groupCode(group.entityType, nextName, nextYear);
+    updates.code = `w${group.workspaceId}-${groupCode(group.entityType, nextName, nextYear)}`.slice(0, 120);
     if (database) return res.json(await database.group.update({ where: { id }, data: updates }));
     Object.assign(group, updates);
     return res.json(group);
@@ -211,13 +361,13 @@ app.patch('/api/groups/:id', authenticate, loadCurrentUser, requireAdmin, async 
   }
 });
 
-app.delete('/api/groups/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+app.delete('/api/groups/:id', authenticate, loadCurrentUser, validateWorkspaceSelection, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
   try {
     const group = database
-      ? await database.group.findUnique({ where: { id } })
-      : demoGroups.find((candidate) => candidate.id === id);
+      ? await database.group.findFirst({ where: { id, ...workspaceFilter(req) } })
+      : demoGroups.find((candidate) => candidate.id === id && (Object.keys(workspaceFilter(req)).length === 0 || candidate.workspaceId === workspaceFilter(req).workspaceId));
     if (!group || !group.active) return res.status(404).json({ message: 'Groupe introuvable ou déjà inactif.' });
     const assignedCount = database
       ? await database.entity.count({ where: { groupId: id } })
@@ -231,9 +381,10 @@ app.delete('/api/groups/:id', authenticate, loadCurrentUser, requireAdmin, async
   }
 });
 
-app.post('/api/entities', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+app.post('/api/entities', authenticate, loadCurrentUser, validateWorkspaceSelection, requireAdmin, async (req, res) => {
   const { firstName, lastName, entityType, groupName, email } = req.body || {};
   const groupId = req.body?.groupId === '' || req.body?.groupId == null ? null : Number(req.body.groupId);
+  const workspaceId = targetWorkspaceId(req);
   const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
   if (![firstName, lastName].every((value) => typeof value === 'string' && value.trim() && value.trim().length <= 100) ||
       !entityTypes.includes(entityType) ||
@@ -251,14 +402,19 @@ app.post('/api/entities', authenticate, loadCurrentUser, requireAdmin, async (re
     groupId,
     groupName: typeof groupName === 'string' ? groupName.trim() || null : null,
     email: cleanEmail || null,
+    workspaceId,
     active: true
   };
   try {
+    const workspace = await findWorkspace(workspaceId);
+    if (!workspace || workspace.type !== workspaceTypeForEntity(entityType)) {
+      return res.status(400).json({ message: 'Sélectionnez un espace actif compatible avec cette catégorie.' });
+    }
     if (groupId !== null) {
       const group = database
-        ? await database.group.findFirst({ where: { id: groupId, active: true } })
-        : demoGroups.find((candidate) => candidate.id === groupId && candidate.active);
-      if (!group || group.entityType !== entityType) return res.status(400).json({ message: 'Le groupe doit être actif et appartenir à la catégorie choisie.' });
+        ? await database.group.findFirst({ where: { id: groupId, workspaceId, active: true } })
+        : demoGroups.find((candidate) => candidate.id === groupId && candidate.workspaceId === workspaceId && candidate.active);
+      if (!group || group.entityType !== entityType) return res.status(400).json({ message: 'Le groupe doit être actif, dans le même espace et appartenir à la catégorie choisie.' });
       values.groupName = group.name;
     }
     const entity = database ? await database.entity.create({ data: values }) : { id: nextEntityId++, ...values };
@@ -269,13 +425,20 @@ app.post('/api/entities', authenticate, loadCurrentUser, requireAdmin, async (re
   }
 });
 
-app.patch('/api/entities/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+app.patch('/api/entities/:id', authenticate, loadCurrentUser, validateWorkspaceSelection, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const { firstName, lastName, entityType, groupName, email } = req.body || {};
   const groupIdProvided = Object.hasOwn(req.body || {}, 'groupId');
+  const workspaceIdProvided = Object.hasOwn(req.body || {}, 'workspaceId');
   const groupId = !groupIdProvided || req.body.groupId === '' || req.body.groupId == null ? null : Number(req.body.groupId);
+  const requestedWorkspaceId = !workspaceIdProvided || req.body.workspaceId === '' || req.body.workspaceId == null
+    ? null
+    : Number(req.body.workspaceId);
   if (!Number.isInteger(id) || id < 1 || (entityType !== undefined && !entityTypes.includes(entityType))) {
     return res.status(400).json({ message: 'Identifiant ou catégorie invalide.' });
+  }
+  if (workspaceIdProvided && (!Number.isInteger(requestedWorkspaceId) || requestedWorkspaceId < 1)) {
+    return res.status(400).json({ message: 'Espace invalide.' });
   }
   const updates = {};
   if (firstName !== undefined) {
@@ -303,29 +466,51 @@ app.patch('/api/entities/:id', authenticate, loadCurrentUser, requireAdmin, asyn
   }
   try {
     if (database) {
-      const entity = await database.entity.findFirst({ where: { id, active: true } });
+      const entity = await database.entity.findFirst({ where: { id, active: true, ...workspaceFilter(req) } });
       if (!entity) return res.status(404).json({ message: 'Entité introuvable.' });
-      const targetGroupId = groupIdProvided ? groupId : entity.groupId;
+      const targetWorkspaceId = workspaceIdProvided ? requestedWorkspaceId : entity.workspaceId;
       const targetType = updates.entityType || entity.entityType;
+      const targetWorkspace = await findWorkspace(targetWorkspaceId);
+      if (!targetWorkspace || workspaceTypeForEntity(targetType) !== targetWorkspace.type) {
+        return res.status(400).json({ message: 'La catégorie ne correspond pas au type de l’espace actif choisi.' });
+      }
+      if (workspaceIdProvided) updates.workspaceId = targetWorkspaceId;
+      if (workspaceIdProvided && targetWorkspaceId !== entity.workspaceId && !groupIdProvided) {
+        updates.groupId = null;
+        updates.groupName = null;
+      }
+      const targetGroupId = groupIdProvided ? groupId : (updates.groupId === null ? null : entity.groupId);
       if (targetGroupId !== null) {
         const group = await database.group.findUnique({ where: { id: targetGroupId } });
-        if (!group || (groupIdProvided && !group.active) || group.entityType !== targetType) {
-          return res.status(400).json({ message: 'Le groupe doit être actif et correspondre à la catégorie de l’entité.' });
+        if (!group || group.workspaceId !== targetWorkspaceId || (groupIdProvided && !group.active) || group.entityType !== targetType) {
+          return res.status(400).json({ message: 'Le groupe doit être actif, dans le même espace et correspondre à la catégorie de l’entité.' });
         }
         updates.groupName = group.name;
       } else if (groupIdProvided) {
         updates.groupName = null;
       }
-      return res.json(await database.entity.update({ where: { id }, data: updates, include: { group: true } }));
+      return res.json(await database.entity.update({ where: { id }, data: updates, include: { group: true, workspace: true } }));
     }
-    const entity = demoEntities.find((candidate) => candidate.id === id && candidate.active);
+    const filter = workspaceFilter(req);
+    const entity = demoEntities.find((candidate) => candidate.id === id && candidate.active &&
+      (!Object.keys(filter).length || candidate.workspaceId === filter.workspaceId));
     if (!entity) return res.status(404).json({ message: 'Entité introuvable.' });
-    const targetGroupId = groupIdProvided ? groupId : entity.groupId;
+    const targetWorkspaceId = workspaceIdProvided ? requestedWorkspaceId : entity.workspaceId;
     const targetType = updates.entityType || entity.entityType;
+    const targetWorkspace = await findWorkspace(targetWorkspaceId);
+    if (!targetWorkspace || workspaceTypeForEntity(targetType) !== targetWorkspace.type) {
+      return res.status(400).json({ message: 'La catégorie ne correspond pas au type de l’espace actif choisi.' });
+    }
+    if (workspaceIdProvided) updates.workspaceId = targetWorkspaceId;
+    if (workspaceIdProvided && targetWorkspaceId !== entity.workspaceId && !groupIdProvided) {
+      updates.groupId = null;
+      updates.groupName = null;
+    }
+    const targetGroupId = groupIdProvided ? groupId : (updates.groupId === null ? null : entity.groupId);
     if (targetGroupId !== null) {
       const group = demoGroups.find((candidate) => candidate.id === targetGroupId);
-      if (!group || (groupIdProvided && !group.active) || group.entityType !== targetType) {
-        return res.status(400).json({ message: 'Le groupe doit être actif et correspondre à la catégorie de l’entité.' });
+      if (!group || group.workspaceId !== targetWorkspaceId || (groupIdProvided && !group.active) || group.entityType !== targetType) {
+        return res.status(400).json({ message: 'Le groupe doit être actif, dans le même espace et correspondre à la catégorie de l’entité.' });
       }
       updates.groupName = group.name;
     } else if (groupIdProvided) {
@@ -338,15 +523,17 @@ app.patch('/api/entities/:id', authenticate, loadCurrentUser, requireAdmin, asyn
   }
 });
 
-app.delete('/api/entities/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+app.delete('/api/entities/:id', authenticate, loadCurrentUser, validateWorkspaceSelection, requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
   try {
     if (database) {
-      const result = await database.entity.updateMany({ where: { id, active: true }, data: { active: false } });
+      const result = await database.entity.updateMany({ where: { id, active: true, ...workspaceFilter(req) }, data: { active: false } });
       if (!result.count) return res.status(404).json({ message: 'Entité introuvable.' });
     } else {
-      const entity = demoEntities.find((candidate) => candidate.id === id && candidate.active);
+      const filter = workspaceFilter(req);
+      const entity = demoEntities.find((candidate) => candidate.id === id && candidate.active &&
+        (!Object.keys(filter).length || candidate.workspaceId === filter.workspaceId));
       if (!entity) return res.status(404).json({ message: 'Entité introuvable.' });
       entity.active = false;
     }
@@ -356,13 +543,14 @@ app.delete('/api/entities/:id', authenticate, loadCurrentUser, requireAdmin, asy
   }
 });
 
-app.get('/api/entities/:id', authenticate, loadCurrentUser, async (req, res) => {
+app.get('/api/entities/:id', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
   try {
     const entity = database
-      ? await database.entity.findUnique({ where: { id }, include: { group: true } })
-      : demoEntities.find((candidate) => candidate.id === id);
+      ? await database.entity.findFirst({ where: { id, ...workspaceFilter(req) }, include: { group: true, workspace: true } })
+      : demoEntities.find((candidate) => candidate.id === id &&
+        (!Object.keys(workspaceFilter(req)).length || candidate.workspaceId === workspaceFilter(req).workspaceId));
     if (!entity) return res.status(404).json({ message: 'Entité introuvable.' });
     return res.json({ ...entity, groupName: entity.group?.name || entity.groupName || null });
   } catch (error) {
@@ -372,7 +560,7 @@ app.get('/api/entities/:id', authenticate, loadCurrentUser, async (req, res) => 
 
 app.get('/api/users', authenticate, loadCurrentUser, requireAdmin, async (_req, res) => {
   try {
-    const users = database ? await database.user.findMany({ orderBy: { name: 'asc' } }) : demoUsers;
+    const users = database ? await database.user.findMany({ include: { workspace: true }, orderBy: { name: 'asc' } }) : demoUsers;
     return res.json(users.map(publicUser));
   } catch (error) {
     return res.status(500).json({ message: 'Impossible de charger les utilisateurs.', detail: error.message });
@@ -384,16 +572,19 @@ app.post('/api/users', authenticate, loadCurrentUser, requireAdmin, async (req, 
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const role = req.body?.role === 'admin' ? 'admin' : req.body?.role === 'user' ? 'user' : '';
-  if (!name || name.length > 120 || !emailPattern.test(email) || email.length > 180 || password.length < 8 || !role) {
-    return res.status(400).json({ message: 'Nom, adresse email, rôle et mot de passe d’au moins 8 caractères requis.' });
+  const workspaceId = role === 'admin' ? null : Number(req.body?.workspaceId);
+  if (!name || name.length > 120 || !emailPattern.test(email) || email.length > 180 || password.length < 8 || !role ||
+      (role === 'user' && (!Number.isInteger(workspaceId) || workspaceId < 1))) {
+    return res.status(400).json({ message: 'Nom, email, rôle, espace utilisateur et mot de passe d’au moins 8 caractères requis.' });
   }
   try {
+    if (role === 'user' && !await findWorkspace(workspaceId)) return res.status(400).json({ message: 'L’espace choisi est introuvable ou inactif.' });
     const existing = await findUserByEmail(email);
     if (existing) return res.status(409).json({ message: 'Un compte utilise déjà cette adresse email.' });
     const passwordHash = await bcrypt.hash(password, 10);
     const user = database
-      ? await database.user.create({ data: { name, email, passwordHash, role } })
-      : { id: nextUserId++, name, email, passwordHash, role };
+      ? await database.user.create({ data: { name, email, passwordHash, role, workspaceId }, include: { workspace: true } })
+      : { id: nextUserId++, name, email, passwordHash, role, workspaceId };
     if (!database) demoUsers.push(user);
     return res.status(201).json(publicUser(user));
   } catch (error) {
@@ -419,6 +610,11 @@ app.patch('/api/users/:id', authenticate, loadCurrentUser, requireAdmin, async (
     if (id === Number(req.user.id) && role !== 'admin') return res.status(400).json({ message: 'Vous ne pouvez pas retirer votre propre rôle administrateur.' });
     updates.role = role;
   }
+  if (Object.hasOwn(req.body || {}, 'workspaceId')) {
+    const workspaceId = req.body.workspaceId === null || req.body.workspaceId === '' ? null : Number(req.body.workspaceId);
+    if (workspaceId !== null && (!Number.isInteger(workspaceId) || workspaceId < 1)) return res.status(400).json({ message: 'Espace invalide.' });
+    updates.workspaceId = workspaceId;
+  }
   if (password !== undefined) {
     if (typeof password !== 'string' || password.length < 8) return res.status(400).json({ message: 'Le mot de passe doit contenir au moins 8 caractères.' });
     updates.passwordHash = await bcrypt.hash(password, 10);
@@ -429,6 +625,12 @@ app.patch('/api/users/:id', authenticate, loadCurrentUser, requireAdmin, async (
       ? await database.user.findUnique({ where: { id } })
       : demoUsers.find((candidate) => candidate.id === id);
     if (!target) return res.status(404).json({ message: 'Utilisateur introuvable.' });
+    const targetRole = updates.role || target.role;
+    const targetWorkspaceId = Object.hasOwn(updates, 'workspaceId') ? updates.workspaceId : target.workspaceId;
+    if (targetRole === 'user' && (!targetWorkspaceId || !await findWorkspace(targetWorkspaceId))) {
+      return res.status(400).json({ message: 'Un utilisateur doit être affecté à un espace actif.' });
+    }
+    if (targetRole === 'admin') updates.workspaceId = null;
     if (target.role === 'admin' && updates.role === 'user') {
       const adminCount = database
         ? await database.user.count({ where: { role: 'admin' } })
@@ -438,7 +640,7 @@ app.patch('/api/users/:id', authenticate, loadCurrentUser, requireAdmin, async (
     if (updates.email && updates.email !== target.email && await findUserByEmail(updates.email)) {
       return res.status(409).json({ message: 'Un compte utilise déjà cette adresse email.' });
     }
-    if (database) return res.json(await database.user.update({ where: { id }, data: updates }).then(publicUser));
+    if (database) return res.json(await database.user.update({ where: { id }, data: updates, include: { workspace: true } }).then(publicUser));
     else Object.assign(target, updates);
     return res.json(publicUser(target));
   } catch (error) {
@@ -469,18 +671,18 @@ app.delete('/api/users/:id', authenticate, loadCurrentUser, requireAdmin, async 
   }
 });
 
-app.get('/api/attendance', authenticate, loadCurrentUser, async (req, res) => {
+app.get('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
   const date = getDay(req.query.date);
   if (!date) return res.status(400).json({ message: 'La date doit respecter le format AAAA-MM-JJ.' });
   if (req.query.type && !entityTypes.includes(req.query.type)) return res.status(400).json({ message: 'Catégorie d’entité invalide.' });
-  const entityWhere = { active: true };
+  const entityWhere = { active: true, ...workspaceFilter(req) };
   if (req.query.type) entityWhere.entityType = req.query.type;
   try {
     if (database) {
       const attendanceDate = new Date(`${date}T00:00:00.000Z`);
       const entities = await database.entity.findMany({
         where: entityWhere,
-        include: { attendances: { where: { attendanceDate } }, group: true },
+        include: { attendances: { where: { attendanceDate } }, group: true, workspace: true },
         orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }]
       });
       return res.json({ date, rows: entities.map(({ attendances, ...entity }) => {
@@ -489,14 +691,19 @@ app.get('/api/attendance', authenticate, loadCurrentUser, async (req, res) => {
       }) });
     }
     const rows = demoEntities.filter((entity) => entity.active && (!entityWhere.entityType || entity.entityType === entityWhere.entityType))
-      .map((entity) => ({ ...entity, group: demoGroups.find((group) => group.id === entity.groupId) || null, ...(demoAttendance.get(`${entity.id}:${date}`) || { status: null, note: '', attendanceId: null }) }));
+      .map((entity) => ({
+        ...entity,
+        group: demoGroups.find((group) => group.id === entity.groupId) || null,
+        workspace: demoWorkspaces.find((workspace) => workspace.id === entity.workspaceId) || null,
+        ...(demoAttendance.get(`${entity.id}:${date}`) || { status: null, note: '', attendanceId: null })
+      }));
     return res.json({ date, rows });
   } catch (error) {
     return res.status(500).json({ message: 'Impossible de charger les présences.', detail: error.message });
   }
 });
 
-app.get('/api/attendance/history', authenticate, loadCurrentUser, async (req, res) => {
+app.get('/api/attendance/history', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
   const from = getDay(req.query.from);
   const to = getDay(req.query.to);
   const type = req.query.type || 'all';
@@ -524,12 +731,13 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, async (req, re
       };
       if (status !== 'all') where.status = status;
       if (entityId !== null) where.entityId = entityId;
-      if (type !== 'all') where.entity = { is: { entityType: type } };
+      const entityScope = { ...workspaceFilter(req), ...(type !== 'all' ? { entityType: type } : {}) };
+      if (Object.keys(entityScope).length) where.entity = { is: entityScope };
       const [count, records] = await Promise.all([
         database.attendance.count({ where }),
         database.attendance.findMany({
         where,
-        include: { entity: true },
+        include: { entity: { include: { workspace: true } } },
         orderBy: [{ attendanceDate: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
         take: limit,
         skip: (page - 1) * limit
@@ -546,16 +754,21 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, async (req, re
     } else {
       const matching = [...demoAttendance.values()].filter((record) => {
         const entity = demoEntities.find((candidate) => candidate.id === record.entityId);
+        const scope = workspaceFilter(req);
         return record.date >= from && record.date <= to &&
           (status === 'all' || record.status === status) &&
           (type === 'all' || entity?.entityType === type) &&
+          (!Object.keys(scope).length || entity?.workspaceId === scope.workspaceId) &&
           (entityId === null || record.entityId === entityId);
       }).sort((left, right) => right.date.localeCompare(left.date) || right.id - left.id);
       rows = {
         count: matching.length,
         items: matching.slice((page - 1) * limit, page * limit).map((record) => ({
           ...record,
-          entity: demoEntities.find((candidate) => candidate.id === record.entityId)
+          entity: {
+            ...demoEntities.find((candidate) => candidate.id === record.entityId),
+            workspace: demoWorkspaces.find((workspace) => workspace.id === demoEntities.find((candidate) => candidate.id === record.entityId)?.workspaceId) || null
+          }
         }))
       };
     }
@@ -565,7 +778,7 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, async (req, re
   }
 });
 
-app.post('/api/attendance', authenticate, loadCurrentUser, async (req, res) => {
+app.post('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
   const entityId = Number(req.body?.entityId);
   const date = getDay(req.body?.date);
   const { status, note } = req.body || {};
@@ -575,7 +788,7 @@ app.post('/api/attendance', authenticate, loadCurrentUser, async (req, res) => {
   }
   try {
     if (database) {
-      const entity = await database.entity.findFirst({ where: { id: entityId, active: true } });
+      const entity = await database.entity.findFirst({ where: { id: entityId, active: true, ...workspaceFilter(req) } });
       if (!entity) return res.status(404).json({ message: 'Entité introuvable ou inactive.' });
       const attendance = await database.attendance.upsert({
         where: { entityId_attendanceDate: { entityId, attendanceDate: new Date(`${date}T00:00:00.000Z`) } },
@@ -584,7 +797,9 @@ app.post('/api/attendance', authenticate, loadCurrentUser, async (req, res) => {
       });
       return res.status(200).json({ ok: true, id: attendance.id, entityId, date, status, note: note?.trim() || '' });
     }
-    const entity = demoEntities.find((candidate) => candidate.id === entityId && candidate.active);
+    const scope = workspaceFilter(req);
+    const entity = demoEntities.find((candidate) => candidate.id === entityId && candidate.active &&
+      (!Object.keys(scope).length || candidate.workspaceId === scope.workspaceId));
     if (!entity) return res.status(404).json({ message: 'Entité introuvable ou inactive.' });
     const key = `${entityId}:${date}`;
     const attendance = { ...(demoAttendance.get(key) || {}), id: Date.now(), entityId, date, status, note: note?.trim() || '' };
@@ -595,7 +810,7 @@ app.post('/api/attendance', authenticate, loadCurrentUser, async (req, res) => {
   }
 });
 
-app.get('/api/dashboard', authenticate, loadCurrentUser, async (req, res) => {
+app.get('/api/dashboard', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
   const date = getDay(req.query.date);
   if (!date) return res.status(400).json({ message: 'La date doit respecter le format AAAA-MM-JJ.' });
   try {
@@ -605,10 +820,11 @@ app.get('/api/dashboard', authenticate, loadCurrentUser, async (req, res) => {
     const attendanceDate = new Date(`${date}T00:00:00.000Z`);
     const rows = database
       ? await database.entity.findMany({
-          where: { active: true },
+          where: { active: true, ...workspaceFilter(req) },
           select: { id: true, entityType: true, attendances: { where: { attendanceDate }, select: { status: true } } }
         })
-      : demoEntities.filter((entity) => entity.active).map((entity) => ({
+      : demoEntities.filter((entity) => entity.active &&
+          (!Object.keys(workspaceFilter(req)).length || entity.workspaceId === workspaceFilter(req).workspaceId)).map((entity) => ({
           entityType: entity.entityType,
           attendances: demoAttendance.has(`${entity.id}:${date}`) ? [demoAttendance.get(`${entity.id}:${date}`)] : []
         }));
@@ -619,12 +835,13 @@ app.get('/api/dashboard', authenticate, loadCurrentUser, async (req, res) => {
               gte: new Date(`${from}T00:00:00.000Z`),
               lte: attendanceDate
             },
-            entity: { is: { active: true } }
+            entity: { is: { active: true, ...workspaceFilter(req) } }
           },
-          include: { entity: true },
+          include: { entity: { include: { workspace: true } } },
           orderBy: { updatedAt: 'desc' }
         })
-      : [...demoAttendance.values()].filter((record) => record.date >= from && record.date <= date && demoEntities.some((entity) => entity.id === record.entityId && entity.active))
+      : [...demoAttendance.values()].filter((record) => record.date >= from && record.date <= date && demoEntities.some((entity) => entity.id === record.entityId && entity.active &&
+          (!Object.keys(workspaceFilter(req)).length || entity.workspaceId === workspaceFilter(req).workspaceId)))
         .map((record) => ({ ...record, entity: demoEntities.find((entity) => entity.id === record.entityId) }));
     const weekByDate = new Map();
     for (let offset = 0; offset < 7; offset += 1) {
@@ -657,6 +874,7 @@ app.get('/api/dashboard', authenticate, loadCurrentUser, async (req, res) => {
         lastName: entity.lastName,
         entityType: entity.entityType,
         groupName: entity.groupName || '',
+        workspaceName: entity.workspace?.name || demoWorkspaces.find((workspace) => workspace.id === entity.workspaceId)?.name || '',
         status: record.status,
         recordedAt: record.updatedAt || null
       };

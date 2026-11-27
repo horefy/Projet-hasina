@@ -106,6 +106,11 @@
 :root[data-theme="light"] .login-card .demo-hint{color:#64748b}
 :root[data-theme="light"] .form-error{color:#a52e44;background:#fff0f2;border-color:#f1c9d0}
 :root[data-theme="light"] .pagination button{color:#40516a;background:#f7f9fc;border-color:#d8e1eb}
+.workspace-select{width:100%;margin-top:4px;padding:3px 20px 3px 0;color:inherit;background:transparent;border:0;outline:0;font:inherit;font-size:10px}
+.workspace-select option{color:#172337;background:#fff}
+.nav-section{margin:18px 12px 4px;color:#60718a;font-size:8px;font-weight:700;letter-spacing:1.2px}
+:root[data-theme="light"] .nav-section{color:#78869a}
 @media(max-width:1100px){.attendance-category-picker{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:1100px){.dashboard-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:760px){.attendance-category-picker{grid-template-columns:1fr}.detail-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.login-theme-toggle{top:12px;right:12px}.sidebar{width:68px;padding:20px 8px}.brand{justify-content:center;padding:0 0 24px}.brand>span:last-child,.workspace,.nav-item span,.sidebar-bottom .profile>span:nth-child(2),.sidebar-bottom .profile>svg{display:none}.nav-item{justify-content:center;padding:12px 8px}.sidebar-bottom .profile{justify-content:center;padding:14px 0 0}.main{margin-left:68px}.topbar{padding:0 16px}.top-actions{gap:9px}.top-date{display:none}.content{padding:25px 16px 38px}.welcome-row{align-items:flex-start;flex-direction:column}.metrics-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dashboard-grid{grid-template-columns:1fr}.attendance-toolbar>.search-box{margin-left:0}.entity-form{grid-template-columns:1fr}.entity-form h2,.entity-form .form-actions{grid-column:1}.table-wrap{overflow-x:auto}.table-wrap table{min-width:650px}}
+@media(max-width:760px){.nav-section{display:none}}

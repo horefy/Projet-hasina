@@ -18,6 +18,11 @@ enum EntityType {
   training
 }
 
+enum WorkspaceType {
+  school
+  training_center
+}
+
 enum AttendanceStatus {
   present
   late
@@ -31,9 +36,11 @@ model User {
   email               String       @unique @db.VarChar(180)
   passwordHash        String       @map("password_hash") @db.VarChar(255)
   role                UserRole     @default(user)
+  workspaceId         Int?         @map("workspace_id")
   createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamp(0)
   updatedAt           DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
   recordedAttendances Attendance[] @relation("AttendanceRecorder")
+  workspace           Workspace?   @relation(fields: [workspaceId], references: [id], onDelete: SetNull, map: "fk_user_workspace")
 
   @@map("users")
 }
@@ -45,13 +52,31 @@ model Group {
   entityType  EntityType @map("entity_type")
   academicYear String?   @map("academic_year") @db.VarChar(20)
   description String?    @db.VarChar(255)
+  workspaceId Int        @map("workspace_id")
   active      Boolean    @default(true)
   createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamp(0)
   updatedAt   DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
   entities    Entity[]
+  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Restrict, map: "fk_group_workspace")
 
-  @@index([entityType, active])
+  @@index([workspaceId, entityType, active])
   @@map("groups")
+}
+
+model Workspace {
+  id        Int           @id @default(autoincrement())
+  code      String        @unique @db.VarChar(80)
+  name      String        @db.VarChar(120)
+  type      WorkspaceType
+  active    Boolean       @default(true)
+  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
+  users     User[]
+  groups    Group[]
+  entities  Entity[]
+
+  @@index([type, active])
+  @@map("workspaces")
 }
 
 model Entity {
@@ -62,13 +87,16 @@ model Entity {
   groupName   String?      @map("group_name") @db.VarChar(150)
   email       String?      @db.VarChar(180)
   groupId     Int?         @map("group_id")
+  workspaceId Int          @map("workspace_id")
   active      Boolean      @default(true)
   createdAt   DateTime     @default(now()) @map("created_at") @db.Timestamp(0)
   updatedAt   DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
   attendances Attendance[]
   group       Group?       @relation(fields: [groupId], references: [id], onDelete: SetNull, map: "fk_entity_group")
+  workspace   Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Restrict, map: "fk_entity_workspace")
 
   @@index([lastName, firstName])
+  @@index([workspaceId, entityType, active])
   @@map("entities")
 }
 
