@@ -1,0 +1,59 @@
+flowchart LR
+  U[Administrateur / Utilisateur] --> A[Authentification]
+  A --> D[Tableau de bord]
+  D --> P[Gestion des présences]
+  D --> E[Gestion des entités]
+  D --> R[Rapports et historiques]
+
+  E --> EL[Élèves]
+  E --> PE[Personnel et enseignants]
+  E --> FO[Participants aux formations]
+
+  P --> F[Filtre par date, entité et statut]
+  F --> S[Présent / Absent / En retard / Excusé]
+  P --> API[API Express JS]
+  E --> API
+  R --> API
+  A --> API
+  API --> DB[(MySQL)]
+
+  subgraph Frontend[Frontend React JSX + Vite]
+    D
+    P
+    E
+    R
+  end
+  subgraph Backend[Backend Express JS]
+    API
+    A
+  end
+  subgraph Donnees[Base de données MySQL]
+    DB
+  end
+
+ erDiagram
+   USERS ||--o{ ATTENDANCE : enregistre
+   ENTITIES ||--o{ ATTENDANCE : possede
+   USERS {
+     int id PK
+     string name
+     string email
+     string password_hash
+     enum role
+   }
+   ENTITIES {
+     int id PK
+     string first_name
+     string last_name
+     enum entity_type
+     string group_name
+     boolean active
+   }
+   ATTENDANCE {
+     int id PK
+     int entity_id FK
+     date attendance_date
+     enum status
+     string note
+     int recorded_by FK
+   }

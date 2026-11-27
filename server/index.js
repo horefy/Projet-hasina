@@ -1,0 +1,705 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
+import { PrismaClient } from '@prisma/client';
+
+const app = express();
+const port = Number(process.env.PORT || 3001);
+const jwtSecret = process.env.JWT_SECRET || 'presencehub-development-secret';
+app.use(cors());
+app.use(express.json({ limit: '32kb' }));
+
+const demoEntities = [
+  { id: 1, firstName: 'Amina', lastName: 'Diallo', entityType: 'student', groupName: 'Terminale S', email: 'amina@example.local', active: true },
+  { id: 2, firstName: 'Thomas', lastName: 'Bernard', entityType: 'student', groupName: '2nde A', email: 'thomas@example.local', active: true },
+  { id: 3, firstName: 'Nadia', lastName: 'Martin', entityType: 'staff', groupName: 'Enseignante · Mathématiques', email: 'nadia@example.local', active: true },
+  { id: 4, firstName: 'Karim', lastName: 'Ouedraogo', entityType: 'training', groupName: 'Formation Excel avancé', email: 'karim@example.local', active: true }
+];
+const demoGroupNames = [...new Set(demoEntities.map((entity) => `${entity.entityType}:${entity.groupName}`))];
+const demoGroups = demoGroupNames.map((value, index) => {
+  const [entityType, name] = value.split(':');
+  const code = `${entityType}-${name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+  return { id: index + 1, code, name, entityType, academicYear: entityType === 'student' ? '2026-2027' : null, description: '', active: true };
+});
+for (const entity of demoEntities) {
+  entity.groupId = demoGroups.find((group) => group.entityType === entity.entityType && group.name === entity.groupName)?.id || null;
+}
+const demoUsers = [
+  { id: 1, name: 'Sophie Laurent', email: 'admin@presencehub.local', passwordHash: null, role: 'admin' },
+  { id: 2, name: 'Utilisateur Démo', email: 'user@presencehub.local', passwordHash: null, role: 'user' }
+];
+const demoAttendance = new Map();
+let nextEntityId = 5;
+let nextUserId = 3;
+let nextGroupId = demoGroups.length + 1;
+const databaseUrl = process.env.DATABASE_URL || (
+  process.env.MYSQL_HOST
+    ? `mysql://${encodeURIComponent(process.env.MYSQL_USER || '')}:${encodeURIComponent(process.env.MYSQL_PASSWORD || '')}@${process.env.MYSQL_HOST}:${Number(process.env.MYSQL_PORT || 3306)}/${encodeURIComponent(process.env.MYSQL_DATABASE || 'presencehub')}`
+    : null
+);
+const database = databaseUrl ? new PrismaClient({ datasources: { db: { url: databaseUrl } } }) : null;
+
+const publicUser = (user) => ({ id: user.id, name: user.name, email: user.email, role: user.role });
+const getDay = (value) => {
+  const date = value || new Date().toISOString().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
+  const parsed = new Date(`${date}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === date ? date : null;
+};
+const entityTypes = ['student', 'staff', 'training'];
+const attendanceStatuses = ['present', 'late', 'absent', 'excused'];
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const groupCode = (entityType, name, academicYear) => {
+  const slug = name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const year = academicYear ? `-${academicYear.replace(/[^a-zA-Z0-9]+/g, '-')}` : '';
+  return `${entityType}-${slug}${year}`.slice(0, 120);
+};
+
+async function findUserByEmail(email) {
+  return database ? database.user.findUnique({ where: { email } }) : demoUsers.find((user) => user.email === email);
+}
+
+function authenticate(req, res, next) {
+  const authorization = req.headers.authorization || '';
+  const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+  if (!token) return res.status(401).json({ message: 'Authentification requise.' });
+  try {
+    req.auth = jwt.verify(token, jwtSecret);
+    return next();
+  } catch {
+    return res.status(401).json({ message: 'Session invalide ou expirée.' });
+  }
+}
+
+async function loadCurrentUser(req, res, next) {
+  try {
+    const user = database
+      ? await database.user.findUnique({ where: { id: Number(req.auth.id) } })
+      : demoUsers.find((candidate) => candidate.id === Number(req.auth.id));
+    if (!user) return res.status(401).json({ message: 'Compte introuvable.' });
+    req.user = user;
+    return next();
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de vérifier le compte.', detail: error.message });
+  }
+}
+
+function requireAdmin(req, res, next) {
+  if (req.user.role !== 'admin') return res.status(403).json({ message: 'Cette action est réservée à l’administrateur.' });
+  return next();
+}
+
+app.get('/api/health', (_req, res) => res.json({ ok: true, database: Boolean(database), service: 'presencehub-api' }));
+
+app.post('/api/auth/login', async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!email || !password) return res.status(400).json({ message: 'Email et mot de passe requis.' });
+  try {
+    const user = await findUserByEmail(email);
+    const validPassword = user && (user.passwordHash
+      ? await bcrypt.compare(password, user.passwordHash)
+      : (email === 'admin@presencehub.local' && password === 'admin123') || (email === 'user@presencehub.local' && password === 'user123'));
+    if (!validPassword) return res.status(401).json({ message: 'Identifiants invalides.' });
+    const token = jwt.sign({ id: user.id, role: user.role }, jwtSecret, { expiresIn: '8h' });
+    return res.json({ token, user: publicUser(user) });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de se connecter.', detail: error.message });
+  }
+});
+
+app.get('/api/auth/me', authenticate, loadCurrentUser, (req, res) => res.json({ user: publicUser(req.user) }));
+
+app.get('/api/entities', authenticate, loadCurrentUser, async (req, res) => {
+  const where = { active: true };
+  if (req.query.type && !entityTypes.includes(req.query.type)) return res.status(400).json({ message: 'Catégorie d’entité invalide.' });
+  if (req.query.type) where.entityType = req.query.type;
+  try {
+    const entities = database
+      ? await database.entity.findMany({ where, include: { group: true }, orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }] })
+      : demoEntities.filter((entity) => entity.active && (!where.entityType || entity.entityType === where.entityType));
+    return res.json(entities.map((entity) => ({
+      ...entity,
+      groupName: entity.group?.name || entity.groupName || null
+    })));
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger les entités.', detail: error.message });
+  }
+});
+
+app.get('/api/groups', authenticate, loadCurrentUser, async (req, res) => {
+  const type = req.query.type || null;
+  if (type && !entityTypes.includes(type)) return res.status(400).json({ message: 'Catégorie de groupe invalide.' });
+  const where = { active: true, ...(type ? { entityType: type } : {}) };
+  try {
+    const groups = database
+      ? await database.group.findMany({ where, include: { _count: { select: { entities: true } } }, orderBy: [{ entityType: 'asc' }, { name: 'asc' }] })
+      : demoGroups.filter((group) => group.active && (!type || group.entityType === type))
+        .map((group) => ({ ...group, _count: { entities: demoEntities.filter((entity) => entity.groupId === group.id && entity.active).length } }));
+    return res.json(groups);
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger les classes, services et formations.', detail: error.message });
+  }
+});
+
+app.post('/api/groups', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const entityType = req.body?.entityType;
+  const academicYear = typeof req.body?.academicYear === 'string' ? req.body.academicYear.trim() || null : null;
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() || null : null;
+  if (!name || name.length > 120 || !entityTypes.includes(entityType) ||
+      (req.body?.academicYear != null && typeof req.body.academicYear !== 'string') ||
+      (academicYear && academicYear.length > 20) ||
+      (req.body?.description != null && typeof req.body.description !== 'string') ||
+      (description && description.length > 255)) {
+    return res.status(400).json({ message: 'Nom, catégorie, année scolaire ou description invalide.' });
+  }
+  const code = groupCode(entityType, name, academicYear);
+  try {
+    const group = database
+      ? await database.group.create({ data: { code, name, entityType, academicYear, description } })
+      : { id: nextGroupId++, code, name, entityType, academicYear, description, active: true, _count: { entities: 0 } };
+    if (!database) demoGroups.push(group);
+    return res.status(201).json(group);
+  } catch (error) {
+    if (error.code === 'P2002' || !database && demoGroups.some((group) => group.code === code)) {
+      return res.status(409).json({ message: 'Ce groupe existe déjà pour cette catégorie et cette année.' });
+    }
+    return res.status(500).json({ message: 'Impossible de créer ce groupe.', detail: error.message });
+  }
+});
+
+app.patch('/api/groups/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
+  const updates = {};
+  if (req.body?.name !== undefined) {
+    if (typeof req.body.name !== 'string' || !req.body.name.trim() || req.body.name.trim().length > 120) {
+      return res.status(400).json({ message: 'Nom de groupe invalide.' });
+    }
+    updates.name = req.body.name.trim();
+  }
+  if (req.body?.academicYear !== undefined) {
+    if (req.body.academicYear !== null && (typeof req.body.academicYear !== 'string' || req.body.academicYear.trim().length > 20)) {
+      return res.status(400).json({ message: 'Année scolaire invalide.' });
+    }
+    updates.academicYear = typeof req.body.academicYear === 'string' ? req.body.academicYear.trim() || null : null;
+  }
+  if (req.body?.description !== undefined) {
+    if (req.body.description !== null && (typeof req.body.description !== 'string' || req.body.description.trim().length > 255)) {
+      return res.status(400).json({ message: 'Description invalide.' });
+    }
+    updates.description = typeof req.body.description === 'string' ? req.body.description.trim() || null : null;
+  }
+  if (!Object.keys(updates).length) return res.status(400).json({ message: 'Aucune modification fournie.' });
+  try {
+    const group = database
+      ? await database.group.findUnique({ where: { id } })
+      : demoGroups.find((candidate) => candidate.id === id);
+    if (!group || !group.active) return res.status(404).json({ message: 'Groupe introuvable ou inactif.' });
+    const nextName = updates.name || group.name;
+    const nextYear = Object.hasOwn(updates, 'academicYear') ? updates.academicYear : group.academicYear;
+    updates.code = groupCode(group.entityType, nextName, nextYear);
+    if (database) return res.json(await database.group.update({ where: { id }, data: updates }));
+    Object.assign(group, updates);
+    return res.json(group);
+  } catch (error) {
+    if (error.code === 'P2002') return res.status(409).json({ message: 'Un groupe de cette catégorie porte déjà ce nom pour cette année.' });
+    return res.status(500).json({ message: 'Impossible de modifier ce groupe.', detail: error.message });
+  }
+});
+
+app.delete('/api/groups/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
+  try {
+    const group = database
+      ? await database.group.findUnique({ where: { id } })
+      : demoGroups.find((candidate) => candidate.id === id);
+    if (!group || !group.active) return res.status(404).json({ message: 'Groupe introuvable ou déjà inactif.' });
+    const assignedCount = database
+      ? await database.entity.count({ where: { groupId: id } })
+      : demoEntities.filter((entity) => entity.groupId === id).length;
+    if (assignedCount) return res.status(409).json({ message: 'Réaffectez les personnes de ce groupe avant de le désactiver.' });
+    if (database) await database.group.update({ where: { id }, data: { active: false } });
+    else group.active = false;
+    return res.json({ ok: true });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de désactiver ce groupe.', detail: error.message });
+  }
+});
+
+app.post('/api/entities', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const { firstName, lastName, entityType, groupName, email } = req.body || {};
+  const groupId = req.body?.groupId === '' || req.body?.groupId == null ? null : Number(req.body.groupId);
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  if (![firstName, lastName].every((value) => typeof value === 'string' && value.trim() && value.trim().length <= 100) ||
+      !entityTypes.includes(entityType) ||
+      (groupName != null && typeof groupName !== 'string') ||
+      (typeof groupName === 'string' && groupName.trim().length > 150) ||
+      (email != null && typeof email !== 'string') ||
+      (cleanEmail && (!emailPattern.test(cleanEmail) || cleanEmail.length > 180)) ||
+      (groupId !== null && (!Number.isInteger(groupId) || groupId < 1))) {
+    return res.status(400).json({ message: 'Prénom, nom, catégorie ou coordonnées invalides.' });
+  }
+  const values = {
+    firstName: firstName.trim(),
+    lastName: lastName.trim(),
+    entityType,
+    groupId,
+    groupName: typeof groupName === 'string' ? groupName.trim() || null : null,
+    email: cleanEmail || null,
+    active: true
+  };
+  try {
+    if (groupId !== null) {
+      const group = database
+        ? await database.group.findFirst({ where: { id: groupId, active: true } })
+        : demoGroups.find((candidate) => candidate.id === groupId && candidate.active);
+      if (!group || group.entityType !== entityType) return res.status(400).json({ message: 'Le groupe doit être actif et appartenir à la catégorie choisie.' });
+      values.groupName = group.name;
+    }
+    const entity = database ? await database.entity.create({ data: values }) : { id: nextEntityId++, ...values };
+    if (!database) demoEntities.push(entity);
+    return res.status(201).json(entity);
+  } catch (error) {
+    return res.status(400).json({ message: 'Impossible de créer cette entité. Vérifiez les données saisies.', detail: error.message });
+  }
+});
+
+app.patch('/api/entities/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const { firstName, lastName, entityType, groupName, email } = req.body || {};
+  const groupIdProvided = Object.hasOwn(req.body || {}, 'groupId');
+  const groupId = !groupIdProvided || req.body.groupId === '' || req.body.groupId == null ? null : Number(req.body.groupId);
+  if (!Number.isInteger(id) || id < 1 || (entityType !== undefined && !entityTypes.includes(entityType))) {
+    return res.status(400).json({ message: 'Identifiant ou catégorie invalide.' });
+  }
+  const updates = {};
+  if (firstName !== undefined) {
+    if (typeof firstName !== 'string' || !firstName.trim() || firstName.trim().length > 100) return res.status(400).json({ message: 'Prénom invalide.' });
+    updates.firstName = firstName.trim();
+  }
+  if (lastName !== undefined) {
+    if (typeof lastName !== 'string' || !lastName.trim() || lastName.trim().length > 100) return res.status(400).json({ message: 'Nom invalide.' });
+    updates.lastName = lastName.trim();
+  }
+  if (entityType !== undefined) updates.entityType = entityType;
+  if (groupIdProvided) {
+    if (req.body.groupId != null && req.body.groupId !== '' && (!Number.isInteger(groupId) || groupId < 1)) return res.status(400).json({ message: 'Groupe invalide.' });
+    updates.groupId = groupId;
+  }
+  if (groupName !== undefined) {
+    if (groupName !== null && (typeof groupName !== 'string' || groupName.trim().length > 150)) return res.status(400).json({ message: 'Groupe ou fonction invalide.' });
+    updates.groupName = typeof groupName === 'string' ? groupName.trim() || null : null;
+  }
+  if (email !== undefined) {
+    if (email !== null && (typeof email !== 'string' || (email.trim() && (!emailPattern.test(email.trim()) || email.trim().length > 180)))) {
+      return res.status(400).json({ message: 'Adresse email invalide.' });
+    }
+    updates.email = typeof email === 'string' ? email.trim().toLowerCase() || null : null;
+  }
+  try {
+    if (database) {
+      const entity = await database.entity.findFirst({ where: { id, active: true } });
+      if (!entity) return res.status(404).json({ message: 'Entité introuvable.' });
+      const targetGroupId = groupIdProvided ? groupId : entity.groupId;
+      const targetType = updates.entityType || entity.entityType;
+      if (targetGroupId !== null) {
+        const group = await database.group.findUnique({ where: { id: targetGroupId } });
+        if (!group || (groupIdProvided && !group.active) || group.entityType !== targetType) {
+          return res.status(400).json({ message: 'Le groupe doit être actif et correspondre à la catégorie de l’entité.' });
+        }
+        updates.groupName = group.name;
+      } else if (groupIdProvided) {
+        updates.groupName = null;
+      }
+      return res.json(await database.entity.update({ where: { id }, data: updates, include: { group: true } }));
+    }
+    const entity = demoEntities.find((candidate) => candidate.id === id && candidate.active);
+    if (!entity) return res.status(404).json({ message: 'Entité introuvable.' });
+    const targetGroupId = groupIdProvided ? groupId : entity.groupId;
+    const targetType = updates.entityType || entity.entityType;
+    if (targetGroupId !== null) {
+      const group = demoGroups.find((candidate) => candidate.id === targetGroupId);
+      if (!group || (groupIdProvided && !group.active) || group.entityType !== targetType) {
+        return res.status(400).json({ message: 'Le groupe doit être actif et correspondre à la catégorie de l’entité.' });
+      }
+      updates.groupName = group.name;
+    } else if (groupIdProvided) {
+      updates.groupName = null;
+    }
+    Object.assign(entity, updates);
+    return res.json(entity);
+  } catch (error) {
+    return res.status(400).json({ message: 'Impossible de modifier cette entité.', detail: error.message });
+  }
+});
+
+app.delete('/api/entities/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
+  try {
+    if (database) {
+      const result = await database.entity.updateMany({ where: { id, active: true }, data: { active: false } });
+      if (!result.count) return res.status(404).json({ message: 'Entité introuvable.' });
+    } else {
+      const entity = demoEntities.find((candidate) => candidate.id === id && candidate.active);
+      if (!entity) return res.status(404).json({ message: 'Entité introuvable.' });
+      entity.active = false;
+    }
+    return res.json({ ok: true });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de supprimer cette entité.', detail: error.message });
+  }
+});
+
+app.get('/api/entities/:id', authenticate, loadCurrentUser, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
+  try {
+    const entity = database
+      ? await database.entity.findUnique({ where: { id }, include: { group: true } })
+      : demoEntities.find((candidate) => candidate.id === id);
+    if (!entity) return res.status(404).json({ message: 'Entité introuvable.' });
+    return res.json({ ...entity, groupName: entity.group?.name || entity.groupName || null });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger cette entité.', detail: error.message });
+  }
+});
+
+app.get('/api/users', authenticate, loadCurrentUser, requireAdmin, async (_req, res) => {
+  try {
+    const users = database ? await database.user.findMany({ orderBy: { name: 'asc' } }) : demoUsers;
+    return res.json(users.map(publicUser));
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger les utilisateurs.', detail: error.message });
+  }
+});
+
+app.post('/api/users', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const role = req.body?.role === 'admin' ? 'admin' : req.body?.role === 'user' ? 'user' : '';
+  if (!name || name.length > 120 || !emailPattern.test(email) || email.length > 180 || password.length < 8 || !role) {
+    return res.status(400).json({ message: 'Nom, adresse email, rôle et mot de passe d’au moins 8 caractères requis.' });
+  }
+  try {
+    const existing = await findUserByEmail(email);
+    if (existing) return res.status(409).json({ message: 'Un compte utilise déjà cette adresse email.' });
+    const passwordHash = await bcrypt.hash(password, 10);
+    const user = database
+      ? await database.user.create({ data: { name, email, passwordHash, role } })
+      : { id: nextUserId++, name, email, passwordHash, role };
+    if (!database) demoUsers.push(user);
+    return res.status(201).json(publicUser(user));
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de créer cet utilisateur.', detail: error.message });
+  }
+});
+
+app.patch('/api/users/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
+  const { name, email, password, role } = req.body || {};
+  const updates = {};
+  if (name !== undefined) {
+    if (typeof name !== 'string' || !name.trim() || name.trim().length > 120) return res.status(400).json({ message: 'Nom invalide.' });
+    updates.name = name.trim();
+  }
+  if (email !== undefined) {
+    if (typeof email !== 'string' || !emailPattern.test(email.trim()) || email.trim().length > 180) return res.status(400).json({ message: 'Adresse email invalide.' });
+    updates.email = email.trim().toLowerCase();
+  }
+  if (role !== undefined) {
+    if (!['admin', 'user'].includes(role)) return res.status(400).json({ message: 'Rôle invalide.' });
+    if (id === Number(req.user.id) && role !== 'admin') return res.status(400).json({ message: 'Vous ne pouvez pas retirer votre propre rôle administrateur.' });
+    updates.role = role;
+  }
+  if (password !== undefined) {
+    if (typeof password !== 'string' || password.length < 8) return res.status(400).json({ message: 'Le mot de passe doit contenir au moins 8 caractères.' });
+    updates.passwordHash = await bcrypt.hash(password, 10);
+  }
+  if (!Object.keys(updates).length) return res.status(400).json({ message: 'Aucune modification fournie.' });
+  try {
+    const target = database
+      ? await database.user.findUnique({ where: { id } })
+      : demoUsers.find((candidate) => candidate.id === id);
+    if (!target) return res.status(404).json({ message: 'Utilisateur introuvable.' });
+    if (target.role === 'admin' && updates.role === 'user') {
+      const adminCount = database
+        ? await database.user.count({ where: { role: 'admin' } })
+        : demoUsers.filter((candidate) => candidate.role === 'admin').length;
+      if (adminCount <= 1) return res.status(409).json({ message: 'Au moins un compte administrateur doit être conservé.' });
+    }
+    if (updates.email && updates.email !== target.email && await findUserByEmail(updates.email)) {
+      return res.status(409).json({ message: 'Un compte utilise déjà cette adresse email.' });
+    }
+    if (database) return res.json(await database.user.update({ where: { id }, data: updates }).then(publicUser));
+    else Object.assign(target, updates);
+    return res.json(publicUser(target));
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de modifier cet utilisateur.', detail: error.message });
+  }
+});
+
+app.delete('/api/users/:id', authenticate, loadCurrentUser, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
+  if (id === Number(req.user.id)) return res.status(400).json({ message: 'Vous ne pouvez pas supprimer votre propre compte.' });
+  try {
+    const target = database
+      ? await database.user.findUnique({ where: { id } })
+      : demoUsers.find((candidate) => candidate.id === id);
+    if (!target) return res.status(404).json({ message: 'Utilisateur introuvable.' });
+    if (target.role === 'admin') {
+      const adminCount = database
+        ? await database.user.count({ where: { role: 'admin' } })
+        : demoUsers.filter((candidate) => candidate.role === 'admin').length;
+      if (adminCount <= 1) return res.status(409).json({ message: 'Le dernier administrateur ne peut pas être supprimé.' });
+    }
+    if (database) await database.user.delete({ where: { id } });
+    else demoUsers.splice(demoUsers.indexOf(target), 1);
+    return res.json({ ok: true });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de supprimer cet utilisateur.', detail: error.message });
+  }
+});
+
+app.get('/api/attendance', authenticate, loadCurrentUser, async (req, res) => {
+  const date = getDay(req.query.date);
+  if (!date) return res.status(400).json({ message: 'La date doit respecter le format AAAA-MM-JJ.' });
+  if (req.query.type && !entityTypes.includes(req.query.type)) return res.status(400).json({ message: 'Catégorie d’entité invalide.' });
+  const entityWhere = { active: true };
+  if (req.query.type) entityWhere.entityType = req.query.type;
+  try {
+    if (database) {
+      const attendanceDate = new Date(`${date}T00:00:00.000Z`);
+      const entities = await database.entity.findMany({
+        where: entityWhere,
+        include: { attendances: { where: { attendanceDate } }, group: true },
+        orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }]
+      });
+      return res.json({ date, rows: entities.map(({ attendances, ...entity }) => {
+        const attendance = attendances[0];
+        return { ...entity, groupName: entity.group?.name || entity.groupName || null, status: attendance?.status || null, note: attendance?.note || '', attendanceId: attendance?.id || null, recordedAt: attendance?.updatedAt || null };
+      }) });
+    }
+    const rows = demoEntities.filter((entity) => entity.active && (!entityWhere.entityType || entity.entityType === entityWhere.entityType))
+      .map((entity) => ({ ...entity, group: demoGroups.find((group) => group.id === entity.groupId) || null, ...(demoAttendance.get(`${entity.id}:${date}`) || { status: null, note: '', attendanceId: null }) }));
+    return res.json({ date, rows });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger les présences.', detail: error.message });
+  }
+});
+
+app.get('/api/attendance/history', authenticate, loadCurrentUser, async (req, res) => {
+  const from = getDay(req.query.from);
+  const to = getDay(req.query.to);
+  const type = req.query.type || 'all';
+  const status = req.query.status || 'all';
+  const entityId = req.query.entityId === undefined ? null : Number(req.query.entityId);
+  const page = req.query.page === undefined ? 1 : Number(req.query.page);
+  const limit = req.query.limit === undefined ? 50 : Number(req.query.limit);
+  if (!from || !to || from > to) return res.status(400).json({ message: 'La période doit contenir des dates valides et être chronologique.' });
+  if ((new Date(`${to}T00:00:00Z`) - new Date(`${from}T00:00:00Z`)) / 86400000 > 366) {
+    return res.status(400).json({ message: 'La période ne peut pas dépasser 367 jours.' });
+  }
+  if (!['all', ...entityTypes].includes(type) || !['all', ...attendanceStatuses].includes(status) ||
+      (entityId !== null && (!Number.isInteger(entityId) || entityId < 1)) ||
+      !Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+    return res.status(400).json({ message: 'Les filtres ou la pagination sont invalides.' });
+  }
+  try {
+    let rows;
+    if (database) {
+      const where = {
+        attendanceDate: {
+          gte: new Date(`${from}T00:00:00.000Z`),
+          lte: new Date(`${to}T00:00:00.000Z`)
+        }
+      };
+      if (status !== 'all') where.status = status;
+      if (entityId !== null) where.entityId = entityId;
+      if (type !== 'all') where.entity = { is: { entityType: type } };
+      const [count, records] = await Promise.all([
+        database.attendance.count({ where }),
+        database.attendance.findMany({
+        where,
+        include: { entity: true },
+        orderBy: [{ attendanceDate: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
+        take: limit,
+        skip: (page - 1) * limit
+      })
+      ]);
+      rows = { count, items: records.map((record) => ({
+        id: record.id,
+        date: record.attendanceDate.toISOString().slice(0, 10),
+        status: record.status,
+        note: record.note || '',
+        recordedAt: record.updatedAt,
+        entity: record.entity
+      })) };
+    } else {
+      const matching = [...demoAttendance.values()].filter((record) => {
+        const entity = demoEntities.find((candidate) => candidate.id === record.entityId);
+        return record.date >= from && record.date <= to &&
+          (status === 'all' || record.status === status) &&
+          (type === 'all' || entity?.entityType === type) &&
+          (entityId === null || record.entityId === entityId);
+      }).sort((left, right) => right.date.localeCompare(left.date) || right.id - left.id);
+      rows = {
+        count: matching.length,
+        items: matching.slice((page - 1) * limit, page * limit).map((record) => ({
+          ...record,
+          entity: demoEntities.find((candidate) => candidate.id === record.entityId)
+        }))
+      };
+    }
+    return res.json({ from, to, page, limit, total: rows.count, pages: Math.ceil(rows.count / limit), rows: rows.items });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger l’historique des présences.', detail: error.message });
+  }
+});
+
+app.post('/api/attendance', authenticate, loadCurrentUser, async (req, res) => {
+  const entityId = Number(req.body?.entityId);
+  const date = getDay(req.body?.date);
+  const { status, note } = req.body || {};
+  if (!Number.isInteger(entityId) || entityId < 1 || !date || !attendanceStatuses.includes(status) ||
+      (note != null && (typeof note !== 'string' || note.length > 255))) {
+    return res.status(400).json({ message: 'Entité, date ou statut de présence invalide.' });
+  }
+  try {
+    if (database) {
+      const entity = await database.entity.findFirst({ where: { id: entityId, active: true } });
+      if (!entity) return res.status(404).json({ message: 'Entité introuvable ou inactive.' });
+      const attendance = await database.attendance.upsert({
+        where: { entityId_attendanceDate: { entityId, attendanceDate: new Date(`${date}T00:00:00.000Z`) } },
+        create: { entityId, attendanceDate: new Date(`${date}T00:00:00.000Z`), status, note: note?.trim() || null, recordedBy: req.user.id },
+        update: { status, note: note?.trim() || null, recordedBy: req.user.id }
+      });
+      return res.status(200).json({ ok: true, id: attendance.id, entityId, date, status, note: note?.trim() || '' });
+    }
+    const entity = demoEntities.find((candidate) => candidate.id === entityId && candidate.active);
+    if (!entity) return res.status(404).json({ message: 'Entité introuvable ou inactive.' });
+    const key = `${entityId}:${date}`;
+    const attendance = { ...(demoAttendance.get(key) || {}), id: Date.now(), entityId, date, status, note: note?.trim() || '' };
+    demoAttendance.set(key, attendance);
+    return res.status(200).json({ ok: true, ...attendance });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible d’enregistrer la présence.', detail: error.message });
+  }
+});
+
+app.get('/api/dashboard', authenticate, loadCurrentUser, async (req, res) => {
+  const date = getDay(req.query.date);
+  if (!date) return res.status(400).json({ message: 'La date doit respecter le format AAAA-MM-JJ.' });
+  try {
+    const weekStart = new Date(`${date}T00:00:00Z`);
+    weekStart.setUTCDate(weekStart.getUTCDate() - 6);
+    const from = weekStart.toISOString().slice(0, 10);
+    const attendanceDate = new Date(`${date}T00:00:00.000Z`);
+    const rows = database
+      ? await database.entity.findMany({
+          where: { active: true },
+          select: { id: true, entityType: true, attendances: { where: { attendanceDate }, select: { status: true } } }
+        })
+      : demoEntities.filter((entity) => entity.active).map((entity) => ({
+          entityType: entity.entityType,
+          attendances: demoAttendance.has(`${entity.id}:${date}`) ? [demoAttendance.get(`${entity.id}:${date}`)] : []
+        }));
+    const weekRecords = database
+      ? await database.attendance.findMany({
+          where: {
+            attendanceDate: {
+              gte: new Date(`${from}T00:00:00.000Z`),
+              lte: attendanceDate
+            },
+            entity: { is: { active: true } }
+          },
+          include: { entity: true },
+          orderBy: { updatedAt: 'desc' }
+        })
+      : [...demoAttendance.values()].filter((record) => record.date >= from && record.date <= date && demoEntities.some((entity) => entity.id === record.entityId && entity.active))
+        .map((record) => ({ ...record, entity: demoEntities.find((entity) => entity.id === record.entityId) }));
+    const weekByDate = new Map();
+    for (let offset = 0; offset < 7; offset += 1) {
+      const current = new Date(`${from}T00:00:00Z`);
+      current.setUTCDate(current.getUTCDate() + offset);
+      const currentDate = current.toISOString().slice(0, 10);
+      weekByDate.set(currentDate, { date: currentDate, present: 0, late: 0, absent: 0, excused: 0 });
+    }
+    for (const record of weekRecords) {
+      const recordDate = record.attendanceDate ? record.attendanceDate.toISOString().slice(0, 10) : record.date;
+      const day = weekByDate.get(recordDate);
+      if (day && attendanceStatuses.includes(record.status)) day[record.status] += 1;
+    }
+    const summary = { total: rows.length, marked: 0, present: 0, late: 0, absent: 0, excused: 0, byType: { student: 0, staff: 0, training: 0 } };
+    for (const row of rows) {
+      summary.byType[row.entityType] += 1;
+      const status = row.attendances?.[0]?.status;
+      if (status) {
+        summary.marked += 1;
+        summary[status] += 1;
+      }
+    }
+    const recent = weekRecords.filter((record) => (record.attendanceDate ? record.attendanceDate.toISOString().slice(0, 10) : record.date) === date)
+      .sort((left, right) => new Date(right.updatedAt || right.id).getTime() - new Date(left.updatedAt || left.id).getTime())
+      .slice(0, 6).map((record) => {
+      const entity = record.entity || demoEntities.find((candidate) => candidate.id === record.entityId);
+      return {
+        id: record.id,
+        firstName: entity.firstName,
+        lastName: entity.lastName,
+        entityType: entity.entityType,
+        groupName: entity.groupName || '',
+        status: record.status,
+        recordedAt: record.updatedAt || null
+      };
+    });
+    return res.json({
+      date,
+      ...summary,
+      unmarked: summary.total - summary.marked,
+      rate: summary.present + summary.late + summary.absent
+        ? Math.round((summary.present + summary.late) / (summary.present + summary.late + summary.absent) * 100)
+        : 0,
+      week: [...weekByDate.values()],
+      recent
+    });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger le tableau de bord.', detail: error.message });
+  }
+});
+
+app.use((error, _req, res, _next) => {
+  console.error('Erreur API non traitée:', error);
+  res.status(500).json({ message: 'Une erreur serveur est survenue.' });
+});
+
+async function start() {
+  if (process.env.NODE_ENV === 'production' && (!process.env.JWT_SECRET || (database && !process.env.ADMIN_PASSWORD))) {
+    throw new Error('JWT_SECRET et ADMIN_PASSWORD doivent être définis en production.');
+  }
+  if (database) {
+    await database.$connect();
+    const adminEmail = (process.env.ADMIN_EMAIL || 'admin@presencehub.local').trim().toLowerCase();
+    const admin = await database.user.findUnique({ where: { email: adminEmail } });
+    if (!admin) {
+      const passwordHash = await bcrypt.hash(process.env.ADMIN_PASSWORD || 'admin123', 10);
+      await database.user.create({ data: { name: process.env.ADMIN_NAME || 'Sophie Laurent', email: adminEmail, passwordHash, role: 'admin' } });
+    }
+  }
+  app.listen(port, '127.0.0.1', () => {
+    console.log(`PresenceHub API listening on http://127.0.0.1:${port}${database ? ' (MySQL/Prisma)' : ' (mode mémoire)'}`);
+  });
+}
+
+start().catch((error) => {
+  console.error('Échec du démarrage de PresenceHub:', error);
+  process.exitCode = 1;
+});

@@ -1,0 +1,10 @@
+{
+  "routes": [
+    { "path": "/", "title": "Tableau de bord" },
+    { "path": "/presences", "title": "Présences" },
+    { "path": "/eleves", "title": "Élèves" },
+    { "path": "/personnel", "title": "Personnel" },
+    { "path": "/formations", "title": "Formations" },
+    { "path": "/rapports", "title": "Rapports" }
+  ]
+}
