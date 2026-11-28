@@ -197,6 +197,10 @@ function EntityManager({ type, token, user, notify, workspaceId, workspaces }) {
     catch (requestError) { setError(requestError.message); }
   }
   useEffect(() => { refresh(); }, [type, token, workspaceId]);
+  useEffect(() => {
+    setForm(null);
+    setDetails(null);
+  }, [workspaceId]);
 
   const filtered = useMemo(() => rows.filter((row) => `${row.firstName} ${row.lastName} ${row.groupName || ''} ${row.email || ''}`.toLowerCase().includes(query.toLowerCase())), [rows, query]);
   function updateField(event) { setForm({ ...form, [event.target.name]: event.target.value }); }
@@ -278,6 +282,11 @@ function GroupManager({ token, notify, workspaceId, workspace }) {
     catch (requestError) { setError(requestError.message); }
   }
   useEffect(() => { refresh(); }, [token, workspaceId]);
+  useEffect(() => {
+    if (!form?.id) {
+      setForm((current) => ({ ...current, entityType: workspace?.type === 'training_center' ? 'training' : 'student' }));
+    }
+  }, [workspaceId, workspace?.type]);
 
   async function submit(event) {
     event.preventDefault();

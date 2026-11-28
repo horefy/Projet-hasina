@@ -93,6 +93,11 @@ function workspaceFilter(req) {
   return Number.isInteger(id) && id > 0 ? { workspaceId: id } : { workspaceId: -1 };
 }
 
+function matchesWorkspaceScope(req, record) {
+  const scope = workspaceFilter(req);
+  return !Object.hasOwn(scope, 'workspaceId') || record.workspaceId === scope.workspaceId;
+}
+
 function targetWorkspaceId(req) {
   if (req.user.role !== 'admin') return req.user.workspaceId;
   const value = req.body?.workspaceId ?? req.query.workspaceId;
@@ -243,6 +248,10 @@ app.post('/api/auth/login', async (req, res) => {
       ? await bcrypt.compare(password, user.passwordHash)
       : (email === 'admin@presencehub.local' && password === 'admin123') || (email === 'user@presencehub.local' && password === 'user123'));
     if (!validPassword) return res.status(401).json({ message: 'Identifiants invalides.' });
+    if (user.role !== 'admin') {
+      const workspace = user.workspace || await findWorkspace(user.workspaceId);
+      if (!workspace || !workspace.active) return res.status(403).json({ message: 'Votre compte n’est associé à aucun espace actif. Contactez un administrateur.' });
+    }
     const token = jwt.sign({ id: user.id, role: user.role }, jwtSecret, { expiresIn: '8h' });
     return res.json({ token, user: publicUser(user) });
   } catch (error) {
@@ -259,7 +268,7 @@ app.get('/api/entities', authenticate, loadCurrentUser, validateWorkspaceSelecti
   try {
     const entities = database
       ? await database.entity.findMany({ where, include: { group: true, workspace: true }, orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }] })
-      : demoEntities.filter((entity) => entity.active && (!where.entityType || entity.entityType === where.entityType))
+      : demoEntities.filter((entity) => entity.active && matchesWorkspaceScope(req, entity) && (!where.entityType || entity.entityType === where.entityType))
         .map((entity) => ({ ...entity, workspace: demoWorkspaces.find((workspace) => workspace.id === entity.workspaceId) || null }));
     return res.json(entities.map((entity) => ({
       ...entity,
@@ -277,7 +286,7 @@ app.get('/api/groups', authenticate, loadCurrentUser, validateWorkspaceSelection
   try {
     const groups = database
       ? await database.group.findMany({ where, include: { workspace: true, _count: { select: { entities: true } } }, orderBy: [{ entityType: 'asc' }, { name: 'asc' }] })
-      : demoGroups.filter((group) => group.active && (!type || group.entityType === type))
+      : demoGroups.filter((group) => group.active && matchesWorkspaceScope(req, group) && (!type || group.entityType === type))
         .map((group) => ({
           ...group,
           workspace: demoWorkspaces.find((workspace) => workspace.id === group.workspaceId) || null,
@@ -690,7 +699,8 @@ app.get('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSelec
         return { ...entity, groupName: entity.group?.name || entity.groupName || null, status: attendance?.status || null, note: attendance?.note || '', attendanceId: attendance?.id || null, recordedAt: attendance?.updatedAt || null };
       }) });
     }
-    const rows = demoEntities.filter((entity) => entity.active && (!entityWhere.entityType || entity.entityType === entityWhere.entityType))
+    const rows = demoEntities.filter((entity) => entity.active && matchesWorkspaceScope(req, entity) &&
+      (!entityWhere.entityType || entity.entityType === entityWhere.entityType))
       .map((entity) => ({
         ...entity,
         group: demoGroups.find((group) => group.id === entity.groupId) || null,
