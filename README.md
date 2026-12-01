@@ -36,7 +36,7 @@ Le fuseau horaire des séances est configurable avec `APP_TIMEZONE` (par défaut
 En mode MySQL, le premier démarrage crée l’administrateur configuré par `ADMIN_EMAIL` et `ADMIN_PASSWORD` s’il n’existe pas. Les utilisateurs et leur espace autorisé sont gérés depuis la page « Utilisateurs ». Les administrateurs voient et administrent tous les espaces; un compte utilisateur ne consulte que les données de l’espace qui lui est attribué.
 
 L’application sépare les établissements scolaires (élèves, personnels et enseignants) des centres de formation (participants). L’administrateur peut créer plusieurs espaces depuis « Espaces de gestion » et les sélectionner dans la barre latérale; chaque espace possède ses propres groupes, fiches et présences. Le registre de présences et les rapports sont filtrés côté serveur selon l’espace sélectionné et les autorisations du compte. Le choix du thème clair ou sombre est disponible dans la barre supérieure et conservé dans le navigateur.
-L’administrateur peut activer ou désactiver les séances, le pointage QR, les absences automatiques et les rapports dans « Fonctionnalités » pour chaque espace sélectionné. Les réglages sont indépendants; le QR et les absences automatiques nécessitent les séances. Le pointage manuel et le répertoire restent disponibles.
+L’administrateur peut activer ou désactiver les séances, le pointage QR, les absences automatiques, les rapports, les justifications, les alertes et la planification récurrente dans « Fonctionnalités » pour chaque espace sélectionné. Le QR, les absences automatiques et les récurrences nécessitent les séances. Le pointage manuel et le répertoire restent disponibles.
 
 ## Données simulatives
 
@@ -54,6 +54,9 @@ Les espaces, groupes, fiches, utilisateurs et présences sont des données persi
 - Les badges QR contiennent des jetons aléatoires individuels, ne sont jamais inclus dans les listes d’entités et peuvent être renouvelés par un administrateur. Le scan nécessite un compte autorisé, une séance ouverte du bon groupe et le jour de la séance; le serveur détermine automatiquement le retard.
 - Le pointage manuel reste disponible en secours et permet de corriger les résultats. À la clôture d’une séance, les membres actifs du groupe sans pointage sont enregistrés comme absents; les pointages existants sont conservés.
 - Chaque pointage garde sa source (QR, manuel ou automatique), son heure de pointage et l’utilisateur opérateur lorsqu’il y en a un. La contrainte existante d’un pointage par personne et par date est conservée.
+- Une absence peut recevoir un motif de justification soumis par un utilisateur de l’espace; l’administrateur l’approuve ou la rejette. Quand le module est activé, un utilisateur ne peut pas marquer directement une absence comme « excusé »; l’approbation administrative applique ce statut et conserve le motif.
+- Les retards et absences déclenchent des alertes internes à PresenceHub pour les utilisateurs de l’espace et les administrateurs. Les alertes peuvent être consultées et marquées comme lues; aucun service email externe n’est requis.
+- La planification récurrente génère les séances correspondant aux jours de semaine choisis sur une période maximale de 180 jours. Les dates déjà planifiées sont ignorées et le calendrier hebdomadaire affiche les séances créées.
 - Le tableau de bord calcule les totaux du jour, les effectifs par catégorie, les non-pointés, une tendance sur sept jours et les derniers pointages. Le taux de présence exclut les absences excusées.
 - L’historique se filtre par période, catégorie et statut, avec pagination. La période de recherche est limitée à 367 jours et les exports CSV respectent les filtres choisis.
 - Le système protège le dernier compte administrateur contre une suppression ou une rétrogradation accidentelle.
@@ -63,13 +66,16 @@ Les espaces, groupes, fiches, utilisateurs et présences sont des données persi
 Toutes les routes sauf `/api/health` et `/api/auth/login` nécessitent un jeton Bearer obtenu à la connexion. Les routes de modification des entités et des comptes sont réservées au rôle `admin`.
 
 - `POST /api/auth/login`, `GET /api/auth/me`
-- `GET/POST /api/workspaces`, `PATCH /api/workspaces/:id` (admin; le PATCH configure aussi `sessionsEnabled`, `qrAttendanceEnabled`, `automaticAbsencesEnabled` et `reportsEnabled`)
+- `GET/POST /api/workspaces`, `PATCH /api/workspaces/:id` (admin; le PATCH configure les sept modules optionnels de l’espace)
 - `GET /api/groups?type=student&workspaceId=1`, `POST/PATCH/DELETE /api/groups` (admin pour les modifications)
 - `GET/POST /api/entities`, `GET/PATCH/DELETE /api/entities/:id`
 - `GET /api/entities/:id/badge`, `POST /api/entities/:id/badge/rotate` (admin pour renouveler)
 - `GET/POST/PATCH/DELETE /api/users`, `PATCH/DELETE /api/users/:id` (admin)
 - `GET/POST /api/attendance` pour le registre quotidien et les pointages
 - `GET/POST /api/attendance/sessions`, `POST /api/attendance/sessions/:id/open`, `POST /api/attendance/sessions/:id/close`
+- `POST /api/attendance/schedules` pour générer une série de séances récurrentes (période maximale : 180 jours)
 - `POST /api/attendance/scan` pour le pointage QR d’une personne inscrite à une séance ouverte
+- `GET /api/attendance/justifications`, `POST /api/attendance/:id/justifications`, `PATCH /api/attendance/justifications/:id`
+- `GET /api/notifications`, `PATCH /api/notifications/:id/read`
 - `GET /api/attendance/history?from=AAAA-MM-JJ&to=AAAA-MM-JJ&type=student&status=present&page=1&limit=50`
 - `GET /api/dashboard?date=AAAA-MM-JJ`

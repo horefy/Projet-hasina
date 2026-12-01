@@ -332,6 +332,10 @@ app.patch('/api/workspaces/:id', authenticate, loadCurrentUser, requireAdmin, as
     if (typeof req.body[feature] !== 'boolean') return res.status(400).json({ message: `Le réglage ${feature} doit être un booléen.` });
     updates[feature] = req.body[feature];
   }
+  if (req.body?.sessionsEnabled === false &&
+      [req.body.qrAttendanceEnabled, req.body.automaticAbsencesEnabled, req.body.recurringSessionsEnabled].includes(true)) {
+    return res.status(400).json({ message: 'Désactivez d’abord les options dépendantes ou utilisez leur désactivation automatique avec les séances.' });
+  }
   if (updates.sessionsEnabled === false) {
     updates.qrAttendanceEnabled = false;
     updates.automaticAbsencesEnabled = false;
@@ -875,12 +879,23 @@ app.get('/api/attendance/sessions', authenticate, loadCurrentUser, validateWorks
       ? await database.attendanceSession.findMany({
           where: {
             sessionDate: { gte: dateTimeFor(from), lte: dateTimeFor(to) },
-            ...(Object.keys(scope).length ? { group: { is: scope } } : {})
+            group: {
+              is: {
+                ...scope,
+                ...(!Object.hasOwn(scope, 'workspaceId') ? { workspace: { is: { sessionsEnabled: true } } } : {})
+              }
+            }
           },
           include: { group: { include: { workspace: true } }, attendances: { select: { status: true } } },
           orderBy: [{ startTime: 'asc' }, { id: 'asc' }]
         })
-      : demoSessions.filter((session) => session.sessionDate >= from && session.sessionDate <= to && matchesWorkspaceScope(req, demoGroups.find((group) => group.id === session.groupId) || {}))
+      : demoSessions.filter((session) => {
+          const group = demoGroups.find((candidate) => candidate.id === session.groupId);
+          const workspace = demoWorkspaces.find((candidate) => candidate.id === group?.workspaceId);
+          return session.sessionDate >= from && session.sessionDate <= to &&
+            matchesWorkspaceScope(req, group || {}) &&
+            (Object.hasOwn(scope, 'workspaceId') || workspace?.sessionsEnabled !== false);
+        })
         .map((session) => ({
           ...session,
           group: { ...demoGroups.find((group) => group.id === session.groupId), workspace: demoWorkspaces.find((workspace) => workspace.id === demoGroups.find((group) => group.id === session.groupId)?.workspaceId) || null },
@@ -1221,6 +1236,7 @@ app.post('/api/attendance/scan', authenticate, loadCurrentUser, validateWorkspac
           recordedBy: req.user.id
         }
       });
+      await notifyWorkspaceAttendance(entity, attendance);
       return res.status(201).json({
         ok: true,
         attendanceId: attendance.id,
@@ -1244,6 +1260,7 @@ app.post('/api/attendance/scan', authenticate, loadCurrentUser, validateWorkspac
     };
     demoAttendance.set(key, attendance);
     session.attendances = [...(session.attendances || []), attendance];
+    await notifyWorkspaceAttendance(entity, attendance);
     return res.status(201).json({
       ok: true,
       attendanceId: attendance.id,
@@ -1289,13 +1306,22 @@ app.get('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSelec
     }
     const rows = demoEntities.filter((entity) => entity.active && matchesWorkspaceScope(req, entity) &&
       (!entityWhere.entityType || entity.entityType === entityWhere.entityType))
-      .map((entity) => publicEntity({
-        ...entity,
-        group: demoGroups.find((group) => group.id === entity.groupId) || null,
-        workspace: demoWorkspaces.find((workspace) => workspace.id === entity.workspaceId) || null,
-        ...(demoAttendance.get(`${entity.id}:${date}`) || { status: null, note: '', attendanceId: null }),
-        justification: demoJustifications.find((item) => item.attendanceId === demoAttendance.get(`${entity.id}:${date}`)?.id) || null
-      }));
+      .map((entity) => {
+        const attendance = demoAttendance.get(`${entity.id}:${date}`);
+        return publicEntity({
+          ...entity,
+          group: demoGroups.find((group) => group.id === entity.groupId) || null,
+          workspace: demoWorkspaces.find((workspace) => workspace.id === entity.workspaceId) || null,
+          status: attendance?.status || null,
+          note: attendance?.note || '',
+          attendanceId: attendance?.id || null,
+          recordedAt: attendance?.updatedAt || null,
+          checkInAt: attendance?.checkInAt || null,
+          source: attendance?.source || null,
+          sessionId: attendance?.sessionId || null,
+          justification: demoJustifications.find((item) => item.attendanceId === attendance?.id) || null
+        });
+      });
     return res.json({ date, rows });
   } catch (error) {
     return res.status(500).json({ message: 'Impossible de charger les présences.', detail: error.message });
@@ -1305,15 +1331,23 @@ app.get('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSelec
 app.get('/api/notifications', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
   try {
     const scope = workspaceFilter(req);
+    if (Object.hasOwn(scope, 'workspaceId') &&
+        !await assertWorkspaceFeature(req, res, 'attendanceAlertsEnabled', scope.workspaceId)) return;
     const notifications = database
       ? await database.attendanceNotification.findMany({
-          where: { recipientId: req.user.id, ...(Object.hasOwn(scope, 'workspaceId') ? { workspaceId: scope.workspaceId } : {}) },
+          where: {
+            recipientId: req.user.id,
+            ...(Object.hasOwn(scope, 'workspaceId')
+              ? { workspaceId: scope.workspaceId }
+              : { workspace: { is: { attendanceAlertsEnabled: true } } })
+          },
           include: { workspace: { select: { id: true, name: true } } },
           orderBy: [{ readAt: 'asc' }, { createdAt: 'desc' }],
           take: 100
         })
       : demoNotifications.filter((item) => item.recipientId === req.user.id &&
-          (!Object.hasOwn(scope, 'workspaceId') || item.workspaceId === scope.workspaceId))
+          (!Object.hasOwn(scope, 'workspaceId') || item.workspaceId === scope.workspaceId) &&
+          demoWorkspaces.find((workspace) => workspace.id === item.workspaceId)?.attendanceAlertsEnabled !== false)
         .sort((left, right) => Number(Boolean(left.readAt)) - Number(Boolean(right.readAt)) || right.createdAt - left.createdAt)
         .slice(0, 100)
         .map((item) => ({ ...item, workspace: demoWorkspaces.find((workspace) => workspace.id === item.workspaceId) }));
@@ -1327,9 +1361,16 @@ app.patch('/api/notifications/:id/read', authenticate, loadCurrentUser, validate
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant d’alerte invalide.' });
   try {
+    const scope = workspaceFilter(req);
     if (database) {
+      const current = await database.attendanceNotification.findFirst({
+        where: { id, recipientId: req.user.id, ...(Object.hasOwn(scope, 'workspaceId') ? { workspaceId: scope.workspaceId } : {}) },
+        select: { workspaceId: true }
+      });
+      if (!current) return res.status(404).json({ message: 'Alerte introuvable.' });
+      if (!await assertWorkspaceFeature(req, res, 'attendanceAlertsEnabled', current.workspaceId)) return;
       const updated = await database.attendanceNotification.updateMany({
-        where: { id, recipientId: req.user.id, ...(Object.hasOwn(workspaceFilter(req), 'workspaceId') ? { workspaceId: workspaceFilter(req).workspaceId } : {}) },
+        where: { id, recipientId: req.user.id, workspaceId: current.workspaceId },
         data: { readAt: new Date() }
       });
       if (!updated.count) return res.status(404).json({ message: 'Alerte introuvable.' });
@@ -1338,6 +1379,7 @@ app.patch('/api/notifications/:id/read', authenticate, loadCurrentUser, validate
     const notification = demoNotifications.find((item) => item.id === id && item.recipientId === req.user.id &&
       matchesWorkspaceScope(req, { workspaceId: item.workspaceId }));
     if (!notification) return res.status(404).json({ message: 'Alerte introuvable.' });
+    if (!await assertWorkspaceFeature(req, res, 'attendanceAlertsEnabled', notification.workspaceId)) return;
     notification.readAt = new Date();
     return res.json({ ok: true });
   } catch (error) {
@@ -1517,7 +1559,14 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, validateWorksp
       if (status !== 'all') where.status = status;
       if (entityId !== null) where.entityId = entityId;
       const entityScope = { ...workspaceFilter(req), ...(type !== 'all' ? { entityType: type } : {}) };
-      if (Object.keys(entityScope).length) where.entity = { is: entityScope };
+      if (Object.keys(entityScope).length || req.user.role === 'admin' && !Object.hasOwn(entityScope, 'workspaceId')) {
+        where.entity = {
+          is: {
+            ...entityScope,
+            ...(!Object.hasOwn(entityScope, 'workspaceId') ? { workspace: { is: { reportsEnabled: true } } } : {})
+          }
+        };
+      }
       const [count, records] = await Promise.all([
         database.attendance.count({ where }),
         database.attendance.findMany({
@@ -1547,6 +1596,7 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, validateWorksp
           (status === 'all' || record.status === status) &&
           (type === 'all' || entity?.entityType === type) &&
           (!Object.keys(scope).length || entity?.workspaceId === scope.workspaceId) &&
+          (Object.hasOwn(scope, 'workspaceId') || demoWorkspaces.find((workspace) => workspace.id === entity?.workspaceId)?.reportsEnabled !== false) &&
           (entityId === null || record.entityId === entityId);
       }).sort((left, right) => right.date.localeCompare(left.date) || right.id - left.id);
       rows = {
@@ -1581,6 +1631,10 @@ app.post('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSele
     if (database) {
       const entity = await database.entity.findFirst({ where: { id: entityId, active: true, ...workspaceFilter(req) } });
       if (!entity) return res.status(404).json({ message: 'Entité introuvable ou inactive.' });
+      if (status === 'excused' && req.user.role !== 'admin' &&
+          (await findWorkspace(entity.workspaceId, false))?.justificationsEnabled !== false) {
+        return res.status(403).json({ message: 'Un administrateur doit approuver la justification avant de marquer l’absence comme excusée.' });
+      }
       if (sessionId !== null) {
         const session = await database.attendanceSession.findFirst({
           where: { id: sessionId, sessionDate: dateTimeFor(date), groupId: entity.groupId },
@@ -1590,11 +1644,16 @@ app.post('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSele
         if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', session.group.workspaceId)) return;
       }
       const checkInAt = status === 'present' || status === 'late' ? new Date() : null;
+      const attendanceDate = dateTimeFor(date);
+      const previous = await database.attendance.findUnique({
+        where: { entityId_attendanceDate: { entityId, attendanceDate } },
+        select: { status: true }
+      });
       const attendance = await database.attendance.upsert({
-        where: { entityId_attendanceDate: { entityId, attendanceDate: new Date(`${date}T00:00:00.000Z`) } },
+        where: { entityId_attendanceDate: { entityId, attendanceDate } },
         create: {
           entityId,
-          attendanceDate: dateTimeFor(date),
+          attendanceDate,
           status,
           note: note?.trim() || null,
           source: 'manual',
@@ -1611,6 +1670,7 @@ app.post('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSele
           recordedBy: req.user.id
         }
       });
+      if (previous?.status !== status) await notifyWorkspaceAttendance(entity, attendance);
       return res.status(200).json({
         ok: true,
         id: attendance.id,
@@ -1626,6 +1686,10 @@ app.post('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSele
     const entity = demoEntities.find((candidate) => candidate.id === entityId && candidate.active &&
       (!Object.keys(scope).length || candidate.workspaceId === scope.workspaceId));
     if (!entity) return res.status(404).json({ message: 'Entité introuvable ou inactive.' });
+    if (status === 'excused' && req.user.role !== 'admin' &&
+        demoWorkspaces.find((workspace) => workspace.id === entity.workspaceId)?.justificationsEnabled !== false) {
+      return res.status(403).json({ message: 'Un administrateur doit approuver la justification avant de marquer l’absence comme excusée.' });
+    }
     if (sessionId !== null) {
       const session = demoSessions.find((candidate) => candidate.id === sessionId &&
         candidate.sessionDate === date && candidate.groupId === entity.groupId);
@@ -1633,6 +1697,7 @@ app.post('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSele
       if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', entity.workspaceId)) return;
     }
     const key = `${entityId}:${date}`;
+    const previousStatus = demoAttendance.get(key)?.status;
     const attendance = {
       ...(demoAttendance.get(key) || {}),
       id: Date.now(),
@@ -1646,6 +1711,7 @@ app.post('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSele
       recordedBy: req.user.id
     };
     demoAttendance.set(key, attendance);
+    if (previousStatus !== status) await notifyWorkspaceAttendance(entity, attendance);
     return res.status(200).json({ ok: true, ...attendance });
   } catch (error) {
     return res.status(500).json({ message: 'Impossible d’enregistrer la présence.', detail: error.message });

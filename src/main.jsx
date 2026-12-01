@@ -55,6 +55,11 @@ function dateOffset(date, offset) {
   return result.toISOString().slice(0, 10);
 }
 
+function weekStartDate(date) {
+  const weekday = new Date(`${date}T00:00:00Z`).getUTCDay();
+  return dateOffset(date, -((weekday + 6) % 7));
+}
+
 async function api(path, { token, ...options } = {}) {
   const response = await fetch(path, {
     ...options,
@@ -434,7 +439,10 @@ function WorkspaceSettings({ token, workspace, onRefresh, notify }) {
       sessionsEnabled: workspace?.sessionsEnabled !== false,
       qrAttendanceEnabled: workspace?.qrAttendanceEnabled !== false,
       automaticAbsencesEnabled: workspace?.automaticAbsencesEnabled !== false,
-      reportsEnabled: workspace?.reportsEnabled !== false
+      reportsEnabled: workspace?.reportsEnabled !== false,
+      justificationsEnabled: workspace?.justificationsEnabled !== false,
+      attendanceAlertsEnabled: workspace?.attendanceAlertsEnabled !== false,
+      recurringSessionsEnabled: workspace?.recurringSessionsEnabled !== false
     });
     setError('');
   }, [workspace]);
@@ -444,7 +452,7 @@ function WorkspaceSettings({ token, workspace, onRefresh, notify }) {
       ...current,
       [feature]: enabled,
       ...(feature === 'sessionsEnabled' && !enabled
-        ? { qrAttendanceEnabled: false, automaticAbsencesEnabled: false }
+        ? { qrAttendanceEnabled: false, automaticAbsencesEnabled: false, recurringSessionsEnabled: false }
         : {})
     }));
   }
@@ -470,7 +478,10 @@ function WorkspaceSettings({ token, workspace, onRefresh, notify }) {
     { id: 'sessionsEnabled', title: 'Séances planifiées', description: 'Planifier, ouvrir et clôturer les séances de présence.' },
     { id: 'qrAttendanceEnabled', title: 'Pointage par badge QR', description: 'Afficher et imprimer les badges, puis scanner les entrées.', dependsOnSessions: true },
     { id: 'automaticAbsencesEnabled', title: 'Absences automatiques', description: 'À la clôture, marquer absents les membres sans pointage.', dependsOnSessions: true },
-    { id: 'reportsEnabled', title: 'Rapports et exports', description: 'Consulter l’historique détaillé et exporter les rapports CSV.' }
+    { id: 'reportsEnabled', title: 'Rapports et exports', description: 'Consulter l’historique détaillé et exporter les rapports CSV.' },
+    { id: 'justificationsEnabled', title: 'Justification des absences', description: 'Recevoir des motifs d’absence et permettre leur validation.' },
+    { id: 'attendanceAlertsEnabled', title: 'Alertes de présence', description: 'Créer des notifications internes lorsqu’une absence ou un retard est enregistré.' },
+    { id: 'recurringSessionsEnabled', title: 'Planification récurrente', description: 'Générer des séances à partir de jours de semaine sélectionnés.', dependsOnSessions: true }
   ];
 
   return <>
@@ -483,22 +494,25 @@ function WorkspaceSettings({ token, workspace, onRefresh, notify }) {
         <span><strong>{option.title}</strong><small>{option.description}</small></span>
         <input type="checkbox" checked={Boolean(settings?.[option.id])} disabled={option.dependsOnSessions && !settings?.sessionsEnabled} onChange={(event) => toggleFeature(option.id, event.target.checked)} />
       </label>)}</div>
-      {!settings?.sessionsEnabled && <p className="muted feature-hint">Le QR et les absences automatiques nécessitent les séances planifiées; ils sont désactivés avec elles.</p>}
+      {!settings?.sessionsEnabled && <p className="muted feature-hint">Le QR, les absences automatiques et la planification récurrente nécessitent les séances planifiées; ils sont désactivés avec elles.</p>}
       <div className="form-actions"><button className="button primary" disabled={saving}>{saving ? 'Enregistrement…' : 'Enregistrer les paramètres'}</button></div>
     </form>
   </>;
 }
 
-function Attendance({ token, notify, workspaceId, workspace }) {
+function Attendance({ token, user, notify, workspaceId, workspace }) {
   const [date, setDate] = useState(localDate());
+  const [calendarStart, setCalendarStart] = useState(() => weekStartDate(localDate()));
   const [type, setType] = useState('all');
   const [groupFilter, setGroupFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [rows, setRows] = useState([]);
   const [availableGroups, setAvailableGroups] = useState([]);
   const [sessions, setSessions] = useState([]);
+  const [justifications, setJustifications] = useState([]);
   const [selectedSessionId, setSelectedSessionId] = useState('');
   const [sessionForm, setSessionForm] = useState({ groupId: '', title: '', startTime: '08:00', lateGraceMinutes: '10' });
+  const [scheduleForm, setScheduleForm] = useState({ groupId: '', title: '', startTime: '08:00', lateGraceMinutes: '10', weekdays: [1, 2, 3, 4, 5], from: localDate(), to: dateOffset(localDate(), 28) });
   const [error, setError] = useState('');
   const [scanMessage, setScanMessage] = useState('');
   const [scanFailed, setScanFailed] = useState(false);
@@ -510,11 +524,16 @@ function Attendance({ token, notify, workspaceId, workspace }) {
   const qrAttendanceEnabled = !workspace || workspace.qrAttendanceEnabled !== false;
   const automaticAbsencesEnabled = !workspace || workspace.automaticAbsencesEnabled !== false;
   const reportsEnabled = !workspace || workspace.reportsEnabled !== false;
+  const justificationsEnabled = !workspace || workspace.justificationsEnabled !== false;
+  const recurringSessionsEnabled = !workspace || workspace.recurringSessionsEnabled !== false;
+  const attendanceAlertsEnabled = !workspace || workspace.attendanceAlertsEnabled !== false;
+  const canMarkExcused = user.role === 'admin' || !justificationsEnabled;
+  const calendarDates = Array.from({ length: 7 }, (_value, index) => dateOffset(calendarStart, index));
 
   async function refreshAttendance() {
     try {
       const result = await api(workspacePath(`/api/attendance?date=${date}`, workspaceId), { token });
-      setRows(result.rows.map((row) => ({ ...row, draftStatus: row.status || '', draftNote: row.note || '' })));
+      setRows(result.rows.map((row) => ({ ...row, draftStatus: row.status || '', draftNote: row.note || '', justificationReason: '' })));
       setError('');
     } catch (requestError) { setError(requestError.message); }
   }
@@ -524,22 +543,29 @@ function Attendance({ token, notify, workspaceId, workspace }) {
       setAvailableGroups([]);
       setSelectedSessionId('');
       setScanning(false);
-      return;
+    } else {
+      try {
+        const [nextSessions, nextGroups] = await Promise.all([
+          api(workspacePath(`/api/attendance/sessions?from=${calendarStart}&to=${dateOffset(calendarStart, 6)}`, workspaceId), { token }),
+          api(workspacePath('/api/groups', workspaceId), { token })
+        ]);
+        setSessions(nextSessions);
+        setAvailableGroups(nextGroups);
+        setSelectedSessionId((current) => nextSessions.some((session) => String(session.id) === current && session.sessionDate === date)
+          ? current
+          : String(nextSessions.find((session) => session.sessionDate === date && session.status === 'open')?.id ||
+            nextSessions.find((session) => session.sessionDate === date)?.id || ''));
+        setError('');
+      } catch (requestError) { setError(requestError.message); }
     }
+  }
+  async function refreshJustifications() {
+    if (!justificationsEnabled) { setJustifications([]); return; }
     try {
-      const [nextSessions, nextGroups] = await Promise.all([
-        api(workspacePath(`/api/attendance/sessions?date=${date}`, workspaceId), { token }),
-        api(workspacePath('/api/groups', workspaceId), { token })
-      ]);
-      setSessions(nextSessions);
-      setAvailableGroups(nextGroups);
-      setSelectedSessionId((current) => nextSessions.some((session) => String(session.id) === current)
-        ? current
-        : String(nextSessions.find((session) => session.status === 'open')?.id || ''));
-      setError('');
+      setJustifications(await api(workspacePath('/api/attendance/justifications', workspaceId), { token }));
     } catch (requestError) { setError(requestError.message); }
   }
-  useEffect(() => { refreshAttendance(); refreshSessions(); }, [date, token, workspaceId, sessionsEnabled]);
+  useEffect(() => { refreshAttendance(); refreshSessions(); refreshJustifications(); }, [date, calendarStart, token, workspaceId, sessionsEnabled, justificationsEnabled]);
   useEffect(() => { setType('all'); setGroupFilter('all'); setStatusFilter('all'); }, [workspaceId]);
 
   const selectedSession = sessions.find((session) => String(session.id) === selectedSessionId) || null;
@@ -574,9 +600,69 @@ function Attendance({ token, notify, workspaceId, workspace }) {
         })
       });
       setSelectedSessionId(String(session.id));
+      setCalendarStart(weekStartDate(date));
       setScanMessage('');
       await refreshSessions();
       notify(`Séance planifiée pour ${session.group.name}.`);
+    } catch (requestError) { setError(requestError.message); }
+  }
+
+  async function createRecurringSessions(event) {
+    event.preventDefault();
+    try {
+      const result = await api(workspacePath('/api/attendance/schedules', workspaceId), {
+        token,
+        method: 'POST',
+        body: JSON.stringify({
+          groupId: Number(scheduleForm.groupId),
+          title: scheduleForm.title,
+          startTime: scheduleForm.startTime,
+          lateGraceMinutes: Number(scheduleForm.lateGraceMinutes),
+          weekdays: scheduleForm.weekdays,
+          from: scheduleForm.from,
+          to: scheduleForm.to
+        })
+      });
+      setCalendarStart(weekStartDate(scheduleForm.from));
+      setDate(scheduleForm.from);
+      setSelectedSessionId('');
+      await refreshSessions();
+      notify(`${result.createdSessions} séance(s) créée(s)${result.skippedSessions ? `, ${result.skippedSessions} date(s) déjà planifiée(s)` : ''}.`);
+    } catch (requestError) { setError(requestError.message); }
+  }
+
+  function toggleScheduleWeekday(day) {
+    setScheduleForm((current) => ({
+      ...current,
+      weekdays: current.weekdays.includes(day)
+        ? current.weekdays.filter((item) => item !== day)
+        : [...current.weekdays, day].sort((a, b) => a - b)
+    }));
+  }
+
+  async function submitJustification(row) {
+    try {
+      await api(workspacePath(`/api/attendance/${row.attendanceId}/justifications`, workspaceId), {
+        token,
+        method: 'POST',
+        body: JSON.stringify({ reason: row.justificationReason })
+      });
+      await Promise.all([refreshAttendance(), refreshJustifications()]);
+      notify('Demande de justification envoyée.');
+    } catch (requestError) { setError(requestError.message); }
+  }
+
+  async function reviewJustification(justification, status) {
+    const message = status === 'approved' ? 'Approuver la justification et marquer cette absence comme excusée ?' : 'Rejeter cette justification ?';
+    if (!window.confirm(message)) return;
+    try {
+      await api(workspacePath(`/api/attendance/justifications/${justification.id}`, workspaceId), {
+        token,
+        method: 'PATCH',
+        body: JSON.stringify({ status })
+      });
+      await Promise.all([refreshAttendance(), refreshJustifications()]);
+      notify(status === 'approved' ? 'Absence marquée comme excusée.' : 'Justification rejetée.');
     } catch (requestError) { setError(requestError.message); }
   }
 
@@ -584,6 +670,8 @@ function Attendance({ token, notify, workspaceId, workspace }) {
     if (action === 'close' && !window.confirm(automaticAbsencesEnabled
       ? 'Clôturer cette séance et marquer automatiquement les non-pointés comme absents ?'
       : 'Clôturer cette séance ?')) return;
+    setDate(session.sessionDate);
+    setCalendarStart(weekStartDate(session.sessionDate));
     try {
       const result = await api(workspacePath(`/api/attendance/sessions/${session.id}/${action}`, workspaceId), { token, method: 'POST' });
       setSelectedSessionId(String(session.id));
@@ -688,21 +776,38 @@ function Attendance({ token, notify, workspaceId, workspace }) {
       <form className="panel session-form" onSubmit={createSession}>
         <div><p className="panel-kicker">SÉANCES</p><h2>Planifier un pointage</h2><p className="muted">{automaticAbsencesEnabled ? 'À la clôture, les personnes non pointées sont marquées absentes.' : 'Les pointages existants sont conservés à la clôture.'}</p></div>
         <label className="form-field">Groupe / formation<select required value={sessionForm.groupId} onChange={(event) => setSessionForm({ ...sessionForm, groupId: event.target.value })}><option value="">Choisir un groupe</option>{availableGroups.map((group) => <option value={group.id} key={group.id}>{group.name}{group.workspace?.name && !workspaceId ? ` · ${group.workspace.name}` : ''}</option>)}</select></label>
-        <label className="form-field">Date de la séance<input type="date" required value={date} onChange={(event) => setDate(event.target.value)} /></label>
+        <label className="form-field">Date de la séance<input type="date" required value={date} onChange={(event) => { setDate(event.target.value); setCalendarStart(weekStartDate(event.target.value)); }} /></label>
         <label className="form-field">Heure de début<input type="time" required value={sessionForm.startTime} onChange={(event) => setSessionForm({ ...sessionForm, startTime: event.target.value })} /></label>
         <label className="form-field">Tolérance retard (minutes)<input type="number" min="0" max="180" required value={sessionForm.lateGraceMinutes} onChange={(event) => setSessionForm({ ...sessionForm, lateGraceMinutes: event.target.value })} /></label>
         <label className="form-field">Intitulé (facultatif)<input maxLength="120" value={sessionForm.title} onChange={(event) => setSessionForm({ ...sessionForm, title: event.target.value })} placeholder="Ex. Appel du matin" /></label>
         <button className="button primary" disabled={!availableGroups.length}><Icon name="plus" size={16} /> Planifier la séance</button>
       </form>
+      {recurringSessionsEnabled && <form className="panel recurring-session-form" onSubmit={createRecurringSessions}>
+        <div><p className="panel-kicker">PLANIFICATION RÉCURRENTE</p><h2>Créer plusieurs séances</h2><p className="muted">Les dates existantes restent inchangées; les doublons sont ignorés.</p></div>
+        <label className="form-field">Groupe / formation<select required value={scheduleForm.groupId} onChange={(event) => setScheduleForm({ ...scheduleForm, groupId: event.target.value })}><option value="">Choisir un groupe</option>{availableGroups.map((group) => <option value={group.id} key={group.id}>{group.name}</option>)}</select></label>
+        <label className="form-field">Intitulé<input maxLength="120" value={scheduleForm.title} onChange={(event) => setScheduleForm({ ...scheduleForm, title: event.target.value })} placeholder="Nom du cours ou de l’appel" /></label>
+        <label className="form-field">Heure<input type="time" required value={scheduleForm.startTime} onChange={(event) => setScheduleForm({ ...scheduleForm, startTime: event.target.value })} /></label>
+        <label className="form-field">Tolérance (minutes)<input type="number" min="0" max="180" required value={scheduleForm.lateGraceMinutes} onChange={(event) => setScheduleForm({ ...scheduleForm, lateGraceMinutes: event.target.value })} /></label>
+        <label className="form-field">Du<input type="date" required value={scheduleForm.from} onChange={(event) => setScheduleForm({ ...scheduleForm, from: event.target.value })} /></label>
+        <label className="form-field">Au<input type="date" required min={scheduleForm.from} value={scheduleForm.to} onChange={(event) => setScheduleForm({ ...scheduleForm, to: event.target.value })} /></label>
+        <fieldset className="weekday-picker"><legend>Jours de répétition</legend>{['Dim', 'Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam'].map((label, day) => <label key={day}><input type="checkbox" checked={scheduleForm.weekdays.includes(day)} onChange={() => toggleScheduleWeekday(day)} />{label}</label>)}</fieldset>
+        <button className="button primary" disabled={!scheduleForm.groupId || !scheduleForm.weekdays.length}><Icon name="plus" size={16} /> Générer les séances</button>
+      </form>}
       <section className="panel session-list">
-        <div className="panel-heading"><div><p className="panel-kicker">SÉANCES PLANIFIÉES</p><h2>{sessions.length} séance(s) · {date}</h2></div></div>
-        {!sessions.length && <p className="muted">Aucune séance planifiée pour cette date.</p>}
-        {sessions.map((session) => <article className={`session-item ${String(session.id) === selectedSessionId ? 'selected' : ''}`} key={session.id}>
-          <button className="session-select" onClick={() => { setSelectedSessionId(String(session.id)); setScanMessage(''); }}><strong>{session.title}</strong><span>{session.group.name} · {session.startTime} · tolérance {session.lateGraceMinutes} min</span><small>{session.counts?.present || 0} présent(s) · {session.counts?.late || 0} retard(s) · {session.counts?.absent || 0} absent(s)</small></button>
-          <span className={`session-state session-${session.status}`}>{session.status === 'scheduled' ? 'Planifiée' : session.status === 'open' ? 'Ouverte' : 'Clôturée'}</span>
-          {session.status === 'scheduled' && <button className="link-button" onClick={() => changeSessionStatus(session, 'open')}>Ouvrir</button>}
-          {session.status === 'open' && <button className="link-button danger-link" onClick={() => changeSessionStatus(session, 'close')}>{automaticAbsencesEnabled ? 'Clôturer & absences' : 'Clôturer'}</button>}
-        </article>)}
+        <div className="panel-heading"><div><p className="panel-kicker">CALENDRIER DES SÉANCES</p><h2>{sessions.length} séance(s) · {calendarDates[0]} — {calendarDates[6]}</h2></div><div className="calendar-navigation"><button type="button" className="button secondary-button" onClick={() => setCalendarStart((current) => dateOffset(current, -7))}>‹ Semaine précédente</button><button type="button" className="button secondary-button" onClick={() => setCalendarStart((current) => dateOffset(current, 7))}>Semaine suivante ›</button></div></div>
+        <div className="session-calendar">{calendarDates.map((day) => {
+          const daySessions = sessions.filter((session) => session.sessionDate === day);
+          return <section className={`calendar-day ${day === date ? 'calendar-day-active' : ''}`} key={day}>
+            <button type="button" className="calendar-day-heading" onClick={() => { setDate(day); setSelectedSessionId(''); }}><strong>{new Date(`${day}T12:00:00`).toLocaleDateString('fr-FR', { weekday: 'short' })}</strong><span>{new Date(`${day}T12:00:00`).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })}</span></button>
+            {!daySessions.length && <small className="muted">Aucune séance</small>}
+            {daySessions.map((session) => <article className={`session-item ${String(session.id) === selectedSessionId ? 'selected' : ''}`} key={session.id}>
+              <button className="session-select" onClick={() => { setDate(session.sessionDate); setSelectedSessionId(String(session.id)); setScanMessage(''); }}><strong>{session.title}</strong><span>{session.group.name} · {session.startTime}</span><small>{session.counts?.present || 0} présent(s) · {session.counts?.late || 0} retard(s) · {session.counts?.absent || 0} absent(s)</small></button>
+              <span className={`session-state session-${session.status}`}>{session.status === 'scheduled' ? 'Planifiée' : session.status === 'open' ? 'Ouverte' : 'Clôturée'}</span>
+              {session.status === 'scheduled' && <button className="link-button" onClick={() => changeSessionStatus(session, 'open')}>Ouvrir</button>}
+              {session.status === 'open' && <button className="link-button danger-link" onClick={() => changeSessionStatus(session, 'close')}>{automaticAbsencesEnabled ? 'Clôturer & absences' : 'Clôturer'}</button>}
+            </article>)}
+          </section>;
+        })}</div>
       </section>
     </section>}
     {sessionsEnabled && selectedSession && <section className="panel scanner-panel">
@@ -713,6 +818,15 @@ function Attendance({ token, notify, workspaceId, workspace }) {
       {!qrAttendanceEnabled && <p className="muted">Le pointage par badge QR est désactivé pour cet espace.</p>}
       {scanning && <div className="scanner-frame"><div id="attendance-qr-reader" /><p>Autorisez la caméra puis présentez le badge QR de la personne.</p></div>}
       {scanMessage && <p className={scanFailed ? 'form-error' : 'scan-success'} role="status">{scanMessage}</p>}
+    </section>}
+    {justificationsEnabled && <section className="panel activity-panel justification-panel">
+      <div className="panel-heading"><div><p className="panel-kicker">SUIVI DES ABSENCES</p><h2>{justifications.length} demande(s) de justification</h2></div></div>
+      {!justifications.length && <p className="muted">Aucune demande de justification pour cet espace.</p>}
+      {justifications.map((item) => <article className="justification-item" key={item.id}>
+        <div><strong>{item.attendance.entity.firstName} {item.attendance.entity.lastName}</strong><small>{item.attendance.entity.workspace?.name || workspace?.name || ''} · {item.attendance.attendanceDate?.slice?.(0, 10) || item.attendance.date}</small><p>{item.reason}</p>{item.reviewNote && <small>Commentaire de validation : {item.reviewNote}</small>}</div>
+        <span className={`session-state justification-${item.status}`}>{item.status === 'pending' ? 'En attente' : item.status === 'approved' ? 'Approuvée' : 'Rejetée'}</span>
+        {user?.role === 'admin' && item.status === 'pending' && <div className="row-actions"><button className="link-button" onClick={() => reviewJustification(item, 'approved')}>Approuver</button><button className="link-button danger-link" onClick={() => reviewJustification(item, 'rejected')}>Rejeter</button></div>}
+      </article>)}
     </section>}
     <section className="attendance-category-picker" aria-label="Choisir la population à pointer">
       <button className={`panel category-choice ${type === 'all' ? 'selected' : ''}`} onClick={() => { setType('all'); setGroupFilter('all'); }}>
@@ -729,10 +843,41 @@ function Attendance({ token, notify, workspaceId, workspace }) {
       <select className="filter-select" value={groupFilter} onChange={(event) => setGroupFilter(event.target.value)}><option value="all">Tous les groupes / formations</option>{groups.map(([groupKey, name]) => <option value={groupKey} key={groupKey}>{name}</option>)}</select>
       <select className="filter-select" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option value="all">Tous les statuts</option><option value="unmarked">Non pointés</option>{attendanceStatuses.map((status) => <option value={status.id} key={status.id}>{status.label}</option>)}</select>
       <label className="search-box small"><Icon name="search" size={16} /><input placeholder="Rechercher..." value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-    </div><div className="table-wrap"><table><thead><tr><th>PERSONNE</th><th>CATÉGORIE / GROUPE</th><th>STATUT</th><th>NOTE</th><th>ACTION</th></tr></thead><tbody>
-      {visibleRows.map((row) => <tr key={row.id}><td><strong>{row.firstName} {row.lastName}</strong></td><td>{entityTypes.find((item) => item.id === row.entityType)?.label}<span className="secondary block">{row.groupName || '—'}</span></td><td><select className="status-select" value={row.draftStatus} onChange={(event) => setRows((current) => current.map((item) => item.id === row.id ? { ...item, draftStatus: event.target.value } : item))}><option value="">Non pointé</option>{attendanceStatuses.map((status) => <option value={status.id} key={status.id}>{status.label}</option>)}</select></td><td><input className="note-input" placeholder={row.source === 'automatic' ? 'Absence automatique' : 'Facultatif'} value={row.draftNote} onChange={(event) => setRows((current) => current.map((item) => item.id === row.id ? { ...item, draftNote: event.target.value } : item))} /></td><td><button className="link-button" disabled={savingId === row.id} onClick={() => save(row)}>{savingId === row.id ? '…' : 'Enregistrer'}</button><span className="secondary block">{row.source === 'qr' ? 'QR' : row.source === 'automatic' ? 'Automatique' : row.source === 'manual' ? 'Manuel' : ''}{row.checkInAt ? ` · ${new Date(row.checkInAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}` : ''}</span></td></tr>)}
-      {!visibleRows.length && <tr><td colSpan="5" className="empty-row">Aucune entité active pour ces critères.</td></tr>}
+    </div><div className="table-wrap"><table><thead><tr><th>PERSONNE</th><th>CATÉGORIE / GROUPE</th><th>STATUT</th><th>NOTE</th>{justificationsEnabled && <th>JUSTIFICATION</th>}<th>ACTION</th></tr></thead><tbody>
+      {visibleRows.map((row) => <tr key={row.id}><td><strong>{row.firstName} {row.lastName}</strong></td><td>{entityTypes.find((item) => item.id === row.entityType)?.label}<span className="secondary block">{row.groupName || '—'}</span></td><td><select className="status-select" value={row.draftStatus} onChange={(event) => setRows((current) => current.map((item) => item.id === row.id ? { ...item, draftStatus: event.target.value } : item))}><option value="">Non pointé</option>{attendanceStatuses.filter((status) => canMarkExcused || status.id !== 'excused').map((status) => <option value={status.id} key={status.id}>{status.label}</option>)}</select></td><td><input className="note-input" placeholder={row.source === 'automatic' ? 'Absence automatique' : 'Facultatif'} value={row.draftNote} onChange={(event) => setRows((current) => current.map((item) => item.id === row.id ? { ...item, draftNote: event.target.value } : item))} /></td>{justificationsEnabled && <td>{row.status === 'absent' && !row.justification ? <div className="justification-submit"><input className="note-input" maxLength="500" placeholder="Motif de l’absence" value={row.justificationReason} onChange={(event) => setRows((current) => current.map((item) => item.id === row.id ? { ...item, justificationReason: event.target.value } : item))} /><button className="link-button" disabled={!row.justificationReason.trim()} onClick={() => submitJustification(row)}>Envoyer</button></div> : row.justification ? <span className={`session-state justification-${row.justification.status}`}>{row.justification.status === 'pending' ? 'En attente' : row.justification.status === 'approved' ? 'Approuvée' : 'Rejetée'}</span> : '—'}</td>}<td><button className="link-button" disabled={savingId === row.id} onClick={() => save(row)}>{savingId === row.id ? '…' : 'Enregistrer'}</button><span className="secondary block">{row.source === 'qr' ? 'QR' : row.source === 'automatic' ? 'Automatique' : row.source === 'manual' ? 'Manuel' : ''}{row.checkInAt ? ` · ${new Date(row.checkInAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}` : ''}</span></td></tr>)}
+      {!visibleRows.length && <tr><td colSpan={justificationsEnabled ? 6 : 5} className="empty-row">Aucune entité active pour ces critères.</td></tr>}
     </tbody></table></div><div className="table-footer"><span>{visibleRows.length} entité(s) affichée(s)</span><span>{visibleRows.filter((row) => row.status).length} pointée(s)</span></div></section>
+  </>;
+}
+
+function Notifications({ token, workspaceId, notify }) {
+  const [notifications, setNotifications] = useState([]);
+  const [error, setError] = useState('');
+  async function refresh() {
+    try {
+      setNotifications(await api(workspacePath('/api/notifications', workspaceId), { token }));
+      setError('');
+    } catch (requestError) { setError(requestError.message); }
+  }
+  useEffect(() => { refresh(); }, [token, workspaceId]);
+  async function markRead(notification) {
+    try {
+      await api(workspacePath(`/api/notifications/${notification.id}/read`, workspaceId), { token, method: 'PATCH' });
+      await refresh();
+      notify('Alerte marquée comme lue.');
+    } catch (requestError) { setError(requestError.message); }
+  }
+  return <>
+    <PageHeader kicker="SUIVI DES PRÉSENCES" title={<>Alertes de <span>présence.</span></>} description="Les utilisateurs autorisés de l’espace reçoivent ici les nouveaux retards et absences." />
+    {error && <p className="form-error" role="alert">{error}</p>}
+    <section className="panel notification-list">
+      {!notifications.length && <p className="muted">Aucune alerte de présence.</p>}
+      {notifications.map((item) => <article className={`notification-item ${item.readAt ? 'notification-read' : ''}`} key={item.id}>
+        <span className="notification-dot" />
+        <div><strong>{item.title}</strong><p>{item.message}</p><small>{item.workspace?.name || 'Espace'} · {new Date(item.createdAt).toLocaleString('fr-FR')}</small></div>
+        {!item.readAt && <button className="link-button" onClick={() => markRead(item)}>Marquer comme lue</button>}
+      </article>)}
+    </section>
   </>;
 }
 
@@ -907,7 +1052,7 @@ function App() {
   if (!token || !user) return <Login onLogin={onLogin} theme={theme} onToggleTheme={() => setTheme((current) => current === 'light' ? 'dark' : 'light')} />;
   const selectedWorkspace = user.role === 'admin'
     ? workspaces.find((workspace) => String(workspace.id) === workspaceId) || null
-    : user.workspace || workspaces[0] || null;
+    : workspaces.find((workspace) => workspace.id === user.workspaceId) || user.workspace || workspaces[0] || null;
   const scopedWorkspaceId = user.role === 'admin' ? workspaceId : String(user.workspaceId || '');
   const availableTypes = entityTypes.filter((type) =>
     !selectedWorkspace || (selectedWorkspace.type === 'school' ? type.id !== 'training' : type.id === 'training')
@@ -923,6 +1068,9 @@ function App() {
       ...availableTypes.filter((type) => type.id === 'training').map(({ id, label, icon }) => ({ id, label, icon }))
     ] : []),
     ...(!selectedWorkspace || selectedWorkspace.reportsEnabled !== false ? navReports : []),
+    ...(!selectedWorkspace || selectedWorkspace.attendanceAlertsEnabled !== false ? [
+      { id: 'alertes', label: 'Alertes de présence', icon: 'chart' }
+    ] : []),
     ...(user.role === 'admin' ? [
       { id: 'nav-admin', label: 'ADMINISTRATION', section: true },
       { id: 'espaces', label: 'Espaces de gestion', icon: 'grid' },
@@ -934,13 +1082,14 @@ function App() {
   const selectedEntityType = entityTypes.find((item) => item.id === active);
   let content;
   if (active === 'dashboard') content = <Dashboard token={token} onNavigate={setActive} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
-  else if (active === 'presences') content = <Attendance token={token} notify={notify} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
+  else if (active === 'presences') content = <Attendance token={token} user={user} notify={notify} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
   else if (selectedEntityType && availableTypes.some((type) => type.id === active)) content = <EntityManager type={active} token={token} user={user} notify={notify} workspaceId={scopedWorkspaceId} workspaces={workspaces} workspace={selectedWorkspace} />;
   else if (active === 'espaces' && user.role === 'admin') content = <WorkspaceManager token={token} notify={notify} onRefresh={refreshWorkspaces} />;
   else if (active === 'groupes' && user.role === 'admin') content = <GroupManager token={token} notify={notify} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
   else if (active === 'utilisateurs' && user.role === 'admin') content = <UserManager token={token} notify={notify} />;
   else if (active === 'parametres' && user.role === 'admin') content = <WorkspaceSettings token={token} workspace={selectedWorkspace} onRefresh={refreshWorkspaces} notify={notify} />;
   else if (active === 'rapports' && (!selectedWorkspace || selectedWorkspace.reportsEnabled !== false)) content = <Reports token={token} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
+  else if (active === 'alertes' && (!selectedWorkspace || selectedWorkspace.attendanceAlertsEnabled !== false)) content = <Notifications token={token} workspaceId={scopedWorkspaceId} notify={notify} />;
   else content = <Dashboard token={token} onNavigate={setActive} workspaceId={scopedWorkspaceId} workspace={selectedWorkspace} />;
 
   return <div className="app-shell"><aside className="sidebar">

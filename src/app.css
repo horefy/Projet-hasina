@@ -147,6 +147,37 @@
 .feature-option input:disabled{cursor:not-allowed;opacity:.5}
 .settings-panel>.form-actions{display:flex;justify-content:flex-end}
 :root[data-theme="light"] .feature-option{background:#f8fafc}
+.recurring-session-form{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:15px}
+.recurring-session-form>div:first-child,.recurring-session-form .weekday-picker,.recurring-session-form>.button{grid-column:1/-1}
+.weekday-picker{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px;border:1px solid var(--border);border-radius:8px}
+.weekday-picker legend{padding:0 6px;color:var(--muted);font-size:11px}
+.weekday-picker label{display:flex;align-items:center;gap:5px;color:var(--text);font-size:11px}
+.weekday-picker input{accent-color:var(--cyan)}
+.calendar-navigation{display:flex;gap:8px;flex-wrap:wrap}
+.session-calendar{display:grid;grid-template-columns:repeat(7,minmax(150px,1fr));gap:9px;overflow-x:auto}
+.calendar-day{min-height:130px;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--panel-2)}
+.calendar-day-active{border-color:var(--cyan);box-shadow:inset 0 0 0 1px var(--cyan)}
+.calendar-day-heading{display:flex;justify-content:space-between;width:100%;margin-bottom:10px;color:var(--text);background:transparent;border:0;text-align:left;cursor:pointer;text-transform:capitalize}
+.calendar-day>small{font-size:10px}
+.calendar-day .session-item{display:grid;gap:7px;margin:6px 0;padding:8px}
+.calendar-day .session-select strong,.calendar-day .session-select span,.calendar-day .session-select small{font-size:9px}
+.calendar-day .session-item>.link-button{justify-self:start}
+.justification-item,.notification-item{display:flex;align-items:center;gap:14px;padding:15px 0;border-top:1px solid var(--border)}
+.justification-item>div:first-child,.notification-item>div{display:grid;gap:5px;flex:1;min-width:0}
+.justification-item strong,.notification-item strong{color:var(--text);font-size:12px}
+.justification-item small,.notification-item small{color:var(--muted);font-size:10px}
+.justification-item p,.notification-item p{margin:0;color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+.justification-submit{display:grid;gap:6px;min-width:140px}
+.justification-submit .note-input{width:100%}
+.justification-approved{color:#14805e;background:rgba(20,128,94,.12)}
+.justification-rejected{color:#c33d55;background:rgba(195,61,85,.12)}
+.justification-pending{color:#a75a00;background:rgba(167,90,0,.12)}
+.notification-list{padding:20px}
+.notification-dot{width:9px;height:9px;flex:0 0 auto;border-radius:50%;background:var(--cyan)}
+.notification-read .notification-dot{background:var(--muted-2)}
+:root[data-theme="light"] .calendar-day{background:#f8fafc}
+@media(max-width:900px){.session-calendar{grid-template-columns:repeat(7,minmax(125px,1fr))}}
+@media(max-width:760px){.recurring-session-form{grid-template-columns:1fr}.recurring-session-form>div:first-child,.recurring-session-form .weekday-picker,.recurring-session-form>.button{grid-column:1}.calendar-navigation{width:100%}.justification-item,.notification-item{align-items:flex-start;flex-wrap:wrap}}
 .workspace-select{width:100%;margin-top:4px;padding:3px 20px 3px 0;color:inherit;background:transparent;border:0;outline:0;font:inherit;font-size:10px}
 .workspace-select option{color:#172337;background:#fff}
 .nav-section{margin:18px 12px 4px;color:#60718a;font-size:8px;font-weight:700;letter-spacing:1.2px}
