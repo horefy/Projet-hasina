@@ -1116,11 +1116,23 @@ app.post('/api/attendance/sessions/:id/close', authenticate, loadCurrentUser, va
               skipDuplicates: true
             });
           }
-          return { closed: true, absences: missing.length };
+          return { closed: true, absences: missing.length, entityIds: missing.map((entity) => entity.id) };
         }
-        return { closed: true, absences: 0 };
+        return { closed: true, absences: 0, entityIds: [] };
       });
       if (!result.closed) return res.status(409).json({ message: 'Cette séance a déjà été clôturée.' });
+      if (result.entityIds.length) {
+        const [entities, attendanceRecords] = await Promise.all([
+          database.entity.findMany({ where: { id: { in: result.entityIds } } }),
+          database.attendance.findMany({
+            where: { entityId: { in: result.entityIds }, sessionId: id, status: 'absent', attendanceDate: session.sessionDate }
+          })
+        ]);
+        const entitiesById = new Map(entities.map((entity) => [entity.id, entity]));
+        for (const attendance of attendanceRecords) {
+          await notifyWorkspaceAttendance(entitiesById.get(attendance.entityId), attendance);
+        }
+      }
       const closed = await database.attendanceSession.findUnique({
         where: { id },
         include: { group: { include: { workspace: true } }, attendances: { select: { status: true } } }
@@ -1138,7 +1150,7 @@ app.post('/api/attendance/sessions/:id/close', authenticate, loadCurrentUser, va
     for (const entity of demoWorkspaces.find((workspace) => workspace.id === workspaceId)?.automaticAbsencesEnabled === false ? [] : roster) {
       const key = `${entity.id}:${session.sessionDate}`;
       if (demoAttendance.has(key)) continue;
-      demoAttendance.set(key, {
+      const attendance = {
         id: Date.now() + automaticAbsences,
         entityId: entity.id,
         date: session.sessionDate,
@@ -1146,7 +1158,9 @@ app.post('/api/attendance/sessions/:id/close', authenticate, loadCurrentUser, va
         note: '',
         source: 'automatic',
         sessionId: id
-      });
+      };
+      demoAttendance.set(key, attendance);
+      await notifyWorkspaceAttendance(entity, attendance);
       automaticAbsences += 1;
     }
     session.status = 'closed';
@@ -1285,6 +1299,191 @@ app.get('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSelec
     return res.json({ date, rows });
   } catch (error) {
     return res.status(500).json({ message: 'Impossible de charger les présences.', detail: error.message });
+  }
+});
+
+app.get('/api/notifications', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  try {
+    const scope = workspaceFilter(req);
+    const notifications = database
+      ? await database.attendanceNotification.findMany({
+          where: { recipientId: req.user.id, ...(Object.hasOwn(scope, 'workspaceId') ? { workspaceId: scope.workspaceId } : {}) },
+          include: { workspace: { select: { id: true, name: true } } },
+          orderBy: [{ readAt: 'asc' }, { createdAt: 'desc' }],
+          take: 100
+        })
+      : demoNotifications.filter((item) => item.recipientId === req.user.id &&
+          (!Object.hasOwn(scope, 'workspaceId') || item.workspaceId === scope.workspaceId))
+        .sort((left, right) => Number(Boolean(left.readAt)) - Number(Boolean(right.readAt)) || right.createdAt - left.createdAt)
+        .slice(0, 100)
+        .map((item) => ({ ...item, workspace: demoWorkspaces.find((workspace) => workspace.id === item.workspaceId) }));
+    return res.json(notifications);
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger les alertes de présence.', detail: error.message });
+  }
+});
+
+app.patch('/api/notifications/:id/read', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant d’alerte invalide.' });
+  try {
+    if (database) {
+      const updated = await database.attendanceNotification.updateMany({
+        where: { id, recipientId: req.user.id, ...(Object.hasOwn(workspaceFilter(req), 'workspaceId') ? { workspaceId: workspaceFilter(req).workspaceId } : {}) },
+        data: { readAt: new Date() }
+      });
+      if (!updated.count) return res.status(404).json({ message: 'Alerte introuvable.' });
+      return res.json({ ok: true });
+    }
+    const notification = demoNotifications.find((item) => item.id === id && item.recipientId === req.user.id &&
+      matchesWorkspaceScope(req, { workspaceId: item.workspaceId }));
+    if (!notification) return res.status(404).json({ message: 'Alerte introuvable.' });
+    notification.readAt = new Date();
+    return res.json({ ok: true });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de marquer cette alerte comme lue.', detail: error.message });
+  }
+});
+
+app.get('/api/attendance/justifications', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const status = req.query.status || 'all';
+  if (!['all', 'pending', 'approved', 'rejected'].includes(status)) {
+    return res.status(400).json({ message: 'Filtre de justification invalide.' });
+  }
+  try {
+    const scope = workspaceFilter(req);
+    if (req.user.role !== 'admin' && !await assertWorkspaceFeature(req, res, 'justificationsEnabled')) return;
+    const records = database
+      ? await database.attendanceJustification.findMany({
+          where: {
+            ...(status !== 'all' ? { status } : {}),
+            attendance: { entity: { ...scope, workspace: { justificationsEnabled: true } } }
+          },
+          include: {
+            submitter: { select: { id: true, name: true } },
+            reviewer: { select: { id: true, name: true } },
+            attendance: { include: { entity: { include: { workspace: { select: { id: true, name: true } } } } } }
+          },
+          orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
+          take: 100
+        })
+      : demoJustifications.filter((item) => {
+          const attendance = [...demoAttendance.values()].find((candidate) => candidate.id === item.attendanceId);
+          const entity = demoEntities.find((candidate) => candidate.id === attendance?.entityId);
+          return (status === 'all' || item.status === status) &&
+            (!Object.hasOwn(scope, 'workspaceId') || entity?.workspaceId === scope.workspaceId) &&
+            demoWorkspaces.find((workspace) => workspace.id === entity?.workspaceId)?.justificationsEnabled !== false;
+        }).sort((left, right) => left.status.localeCompare(right.status) || right.createdAt - left.createdAt)
+        .slice(0, 100)
+        .map((item) => {
+          const attendance = [...demoAttendance.values()].find((candidate) => candidate.id === item.attendanceId);
+          const entity = demoEntities.find((candidate) => candidate.id === attendance?.entityId);
+          return {
+            ...item,
+            attendance: {
+              ...attendance,
+              entity: { ...entity, workspace: demoWorkspaces.find((workspace) => workspace.id === entity?.workspaceId) }
+            }
+          };
+        });
+    return res.json(records);
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger les demandes de justification.', detail: error.message });
+  }
+});
+
+app.post('/api/attendance/:id/justifications', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const attendanceId = Number(req.params.id);
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (!Number.isInteger(attendanceId) || attendanceId < 1 || !reason || reason.length > 500) {
+    return res.status(400).json({ message: 'Un motif de 1 à 500 caractères est requis.' });
+  }
+  try {
+    if (database) {
+      const attendance = await database.attendance.findFirst({
+        where: { id: attendanceId, entity: workspaceFilter(req) },
+        include: { entity: { select: { workspaceId: true } }, justification: true }
+      });
+      if (!attendance) return res.status(404).json({ message: 'Pointage introuvable dans votre espace.' });
+      if (!await assertWorkspaceFeature(req, res, 'justificationsEnabled', attendance.entity.workspaceId)) return;
+      if (attendance.status !== 'absent') return res.status(409).json({ message: 'Seule une absence peut recevoir une demande de justification.' });
+      if (attendance.justification?.status === 'pending' || attendance.justification?.status === 'approved') {
+        return res.status(409).json({ message: 'Une demande est déjà en cours ou approuvée pour cette absence.' });
+      }
+      const justification = attendance.justification
+        ? await database.attendanceJustification.update({
+            where: { attendanceId },
+            data: { reason, status: 'pending', submittedBy: req.user.id, reviewedBy: null, reviewedAt: null, reviewNote: null }
+          })
+        : await database.attendanceJustification.create({ data: { attendanceId, reason, submittedBy: req.user.id } });
+      return res.status(201).json(justification);
+    }
+    const attendance = [...demoAttendance.values()].find((item) => item.id === attendanceId);
+    const entity = demoEntities.find((item) => item.id === attendance?.entityId);
+    if (!attendance || !entity || !matchesWorkspaceScope(req, entity)) return res.status(404).json({ message: 'Pointage introuvable dans votre espace.' });
+    if (!await assertWorkspaceFeature(req, res, 'justificationsEnabled', entity.workspaceId)) return;
+    if (attendance.status !== 'absent') return res.status(409).json({ message: 'Seule une absence peut recevoir une demande de justification.' });
+    let justification = demoJustifications.find((item) => item.attendanceId === attendanceId);
+    if (justification?.status === 'pending' || justification?.status === 'approved') {
+      return res.status(409).json({ message: 'Une demande est déjà en cours ou approuvée pour cette absence.' });
+    }
+    if (justification) Object.assign(justification, { reason, status: 'pending', submittedBy: req.user.id, reviewedBy: null, reviewedAt: null, reviewNote: '' });
+    else {
+      justification = { id: nextJustificationId++, attendanceId, reason, status: 'pending', submittedBy: req.user.id, reviewedBy: null, reviewedAt: null, reviewNote: '', createdAt: new Date() };
+      demoJustifications.push(justification);
+    }
+    return res.status(201).json(justification);
+  } catch (error) {
+    if (error.code === 'P2002') return res.status(409).json({ message: 'Une demande de justification existe déjà pour ce pointage.' });
+    return res.status(500).json({ message: 'Impossible de déposer cette justification.', detail: error.message });
+  }
+});
+
+app.patch('/api/attendance/justifications/:id', authenticate, loadCurrentUser, validateWorkspaceSelection, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const status = req.body?.status;
+  const reviewNote = typeof req.body?.reviewNote === 'string' ? req.body.reviewNote.trim() : '';
+  if (!Number.isInteger(id) || id < 1 || !['approved', 'rejected'].includes(status) || reviewNote.length > 255) {
+    return res.status(400).json({ message: 'Décision ou commentaire de validation invalide.' });
+  }
+  try {
+    if (database) {
+      const justification = await database.attendanceJustification.findFirst({
+        where: { id, attendance: { entity: workspaceFilter(req) } },
+        include: { attendance: { include: { entity: { select: { workspaceId: true } } } } }
+      });
+      if (!justification) return res.status(404).json({ message: 'Demande de justification introuvable.' });
+      if (!await assertWorkspaceFeature(req, res, 'justificationsEnabled', justification.attendance.entity.workspaceId)) return;
+      if (justification.status !== 'pending') return res.status(409).json({ message: 'Cette demande a déjà été traitée.' });
+      const data = { status, reviewNote: reviewNote || null, reviewedBy: req.user.id, reviewedAt: new Date() };
+      const updated = await database.$transaction(async (transaction) => {
+        const result = await transaction.attendanceJustification.updateMany({ where: { id, status: 'pending' }, data });
+        if (!result.count) return null;
+        if (status === 'approved') {
+          await transaction.attendance.update({
+            where: { id: justification.attendanceId },
+            data: { status: 'excused', note: justification.reason }
+          });
+        }
+        return transaction.attendanceJustification.findUnique({ where: { id } });
+      });
+      if (!updated) return res.status(409).json({ message: 'Cette demande a déjà été traitée.' });
+      return res.json(updated);
+    }
+    const justification = demoJustifications.find((item) => item.id === id);
+    const attendance = [...demoAttendance.values()].find((item) => item.id === justification?.attendanceId);
+    const entity = demoEntities.find((item) => item.id === attendance?.entityId);
+    if (!justification || !entity || !matchesWorkspaceScope(req, entity)) return res.status(404).json({ message: 'Demande de justification introuvable.' });
+    if (!await assertWorkspaceFeature(req, res, 'justificationsEnabled', entity.workspaceId)) return;
+    if (justification.status !== 'pending') return res.status(409).json({ message: 'Cette demande a déjà été traitée.' });
+    Object.assign(justification, { status, reviewNote, reviewedBy: req.user.id, reviewedAt: new Date() });
+    if (status === 'approved') {
+      attendance.status = 'excused';
+      attendance.note = justification.reason;
+    }
+    return res.json(justification);
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de traiter cette justification.', detail: error.message });
   }
 });
 
