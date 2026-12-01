@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
+import { randomBytes } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 
 const app = express();
@@ -11,9 +12,10 @@ const jwtSecret = process.env.JWT_SECRET || 'presencehub-development-secret';
 app.use(cors());
 app.use(express.json({ limit: '32kb' }));
 
+const workspaceFeatureKeys = ['sessionsEnabled', 'qrAttendanceEnabled', 'automaticAbsencesEnabled', 'reportsEnabled', 'justificationsEnabled', 'attendanceAlertsEnabled', 'recurringSessionsEnabled'];
 const demoWorkspaces = [
-  { id: 1, code: 'etablissement-demo', name: 'Établissement Démo', type: 'school', active: true },
-  { id: 2, code: 'centre-formation-demo', name: 'Centre de formation Démo', type: 'training_center', active: true }
+  { id: 1, code: 'etablissement-demo', name: 'Établissement Démo', type: 'school', active: true, sessionsEnabled: true, qrAttendanceEnabled: true, automaticAbsencesEnabled: true, reportsEnabled: true, justificationsEnabled: true, attendanceAlertsEnabled: true, recurringSessionsEnabled: true },
+  { id: 2, code: 'centre-formation-demo', name: 'Centre de formation Démo', type: 'training_center', active: true, sessionsEnabled: true, qrAttendanceEnabled: true, automaticAbsencesEnabled: true, reportsEnabled: true, justificationsEnabled: true, attendanceAlertsEnabled: true, recurringSessionsEnabled: true }
 ];
 const demoEntities = [
   { id: 1, firstName: 'Amina', lastName: 'Diallo', entityType: 'student', groupName: 'Terminale S', email: 'amina@example.local', workspaceId: 1, active: true },
@@ -36,23 +38,40 @@ const demoUsers = [
   { id: 2, name: 'Utilisateur Démo', email: 'user@presencehub.local', passwordHash: null, role: 'user', workspaceId: 1 }
 ];
 const demoAttendance = new Map();
+const demoSessions = [];
+const demoSchedules = [];
+const demoJustifications = [];
+const demoNotifications = [];
 let nextEntityId = 5;
 let nextUserId = 3;
 let nextGroupId = demoGroups.length + 1;
 let nextWorkspaceId = demoWorkspaces.length + 1;
+let nextSessionId = 1;
+let nextScheduleId = 1;
+let nextJustificationId = 1;
+let nextNotificationId = 1;
 const databaseUrl = process.env.DATABASE_URL || (
   process.env.MYSQL_HOST
     ? `mysql://${encodeURIComponent(process.env.MYSQL_USER || '')}:${encodeURIComponent(process.env.MYSQL_PASSWORD || '')}@${process.env.MYSQL_HOST}:${Number(process.env.MYSQL_PORT || 3306)}/${encodeURIComponent(process.env.MYSQL_DATABASE || 'presencehub')}`
     : null
 );
-const database = databaseUrl ? new PrismaClient({ datasources: { db: { url: databaseUrl } } }) : null;
+const database = process.env.NODE_ENV === 'test'
+  ? null
+  : databaseUrl ? new PrismaClient({ datasources: { db: { url: databaseUrl } } }) : null;
 
 const publicWorkspace = (workspace) => workspace && ({
   id: workspace.id,
   code: workspace.code,
   name: workspace.name,
   type: workspace.type,
-  active: workspace.active
+  active: workspace.active,
+  sessionsEnabled: workspace.sessionsEnabled !== false,
+  qrAttendanceEnabled: workspace.qrAttendanceEnabled !== false,
+  automaticAbsencesEnabled: workspace.automaticAbsencesEnabled !== false,
+  reportsEnabled: workspace.reportsEnabled !== false,
+  justificationsEnabled: workspace.justificationsEnabled !== false,
+  attendanceAlertsEnabled: workspace.attendanceAlertsEnabled !== false,
+  recurringSessionsEnabled: workspace.recurringSessionsEnabled !== false
 });
 const publicUser = (user) => ({
   id: user.id,
@@ -62,6 +81,11 @@ const publicUser = (user) => ({
   workspaceId: user.workspaceId ?? null,
   workspace: publicWorkspace(user.workspace || demoWorkspaces.find((workspace) => workspace.id === user.workspaceId))
 });
+const publicEntity = (entity) => {
+  if (!entity) return entity;
+  const { badgeToken, ...record } = entity;
+  return record;
+};
 const getDay = (value) => {
   const date = value || new Date().toISOString().slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null;
@@ -78,6 +102,67 @@ const groupCode = (entityType, name, academicYear) => {
   const year = academicYear ? `-${academicYear.replace(/[^a-zA-Z0-9]+/g, '-')}` : '';
   return `${entityType}-${slug}${year}`.slice(0, 120);
 };
+const newBadgeToken = () => randomBytes(24).toString('base64url');
+const dateTimeFor = (date) => new Date(`${date}T00:00:00.000Z`);
+const sessionDateString = (session) => session.sessionDate instanceof Date
+  ? session.sessionDate.toISOString().slice(0, 10)
+  : session.sessionDate;
+function currentAttendanceTime() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: process.env.APP_TIMEZONE || 'Indian/Antananarivo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  }).formatToParts(new Date()).reduce((result, part) => {
+    if (part.type !== 'literal') result[part.type] = part.value;
+    return result;
+  }, {});
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    minutes: Number(parts.hour) * 60 + Number(parts.minute)
+  };
+}
+const sessionSummary = (session) => ({
+  ...session,
+  sessionDate: sessionDateString(session),
+  counts: (session.attendances || []).reduce((counts, attendance) => {
+    counts[attendance.status] = (counts[attendance.status] || 0) + 1;
+    return counts;
+  }, {})
+});
+
+async function notifyWorkspaceAttendance(entity, attendance) {
+  if (!['absent', 'late'].includes(attendance.status)) return;
+  const workspace = await findWorkspace(entity.workspaceId, false);
+  if (!workspace?.attendanceAlertsEnabled) return;
+  const statusLabel = attendance.status === 'absent' ? 'absent' : 'en retard';
+  const recipients = database
+    ? await database.user.findMany({
+        where: { OR: [{ role: 'admin' }, { role: 'user', workspaceId: entity.workspaceId }] },
+        select: { id: true }
+      })
+    : demoUsers.filter((user) => user.role === 'admin' || user.workspaceId === entity.workspaceId).map((user) => ({ id: user.id }));
+  const notificationData = recipients.map((recipient) => ({
+    recipientId: recipient.id,
+    workspaceId: entity.workspaceId,
+    attendanceId: attendance.id,
+    title: `Présence signalée : ${statusLabel}`,
+    message: `${entity.firstName} ${entity.lastName} a été marqué(e) ${statusLabel} le ${attendance.date || sessionDateString({ sessionDate: attendance.attendanceDate })}.`
+  }));
+  if (database && notificationData.length) {
+    await database.attendanceNotification.createMany({ data: notificationData });
+  } else if (!database) {
+    for (const notification of notificationData) demoNotifications.push({
+      id: nextNotificationId++,
+      ...notification,
+      readAt: null,
+      createdAt: new Date()
+    });
+  }
+}
 
 async function findUserByEmail(email) {
   return database ? database.user.findUnique({ where: { email }, include: { workspace: true } }) : demoUsers.find((user) => user.email === email);
@@ -109,6 +194,32 @@ async function findWorkspace(id, activeOnly = true) {
   if (!Number.isInteger(id) || id < 1) return null;
   if (database) return database.workspace.findFirst({ where: { id, ...(activeOnly ? { active: true } : {}) } });
   return demoWorkspaces.find((workspace) => workspace.id === id && (!activeOnly || workspace.active)) || null;
+}
+
+async function assertWorkspaceFeature(req, res, feature, workspaceId = null) {
+  const selectedWorkspaceId = workspaceId ?? (req.user.role === 'admin'
+    ? (req.query.workspaceId && req.query.workspaceId !== 'all' ? Number(req.query.workspaceId) : null)
+    : req.user.workspaceId);
+  if (!selectedWorkspaceId) return true;
+  const workspace = await findWorkspace(selectedWorkspaceId, false);
+  if (!workspace) {
+    res.status(404).json({ message: 'Espace introuvable.' });
+    return false;
+  }
+  if (workspace[feature] === false) {
+    const labels = {
+      sessionsEnabled: 'Les séances planifiées sont désactivées dans les paramètres de cet espace.',
+      qrAttendanceEnabled: 'Le pointage par QR est désactivé dans les paramètres de cet espace.',
+      automaticAbsencesEnabled: 'Les absences automatiques sont désactivées dans les paramètres de cet espace.',
+      reportsEnabled: 'Les rapports sont désactivés dans les paramètres de cet espace.',
+      justificationsEnabled: 'La justification des absences est désactivée dans les paramètres de cet espace.',
+      attendanceAlertsEnabled: 'Les alertes de présence sont désactivées dans les paramètres de cet espace.',
+      recurringSessionsEnabled: 'La planification récurrente est désactivée dans les paramètres de cet espace.'
+    };
+    res.status(403).json({ message: labels[feature] || 'Cette fonctionnalité est désactivée dans cet espace.' });
+    return false;
+  }
+  return true;
 }
 
 function authenticate(req, res, next) {
@@ -168,7 +279,7 @@ app.get('/api/workspaces', authenticate, loadCurrentUser, async (req, res) => {
     const workspaces = database
       ? await database.workspace.findMany({ include: { _count: { select: { users: true, entities: true } } }, orderBy: [{ type: 'asc' }, { name: 'asc' }] })
       : demoWorkspaces.map((workspace) => ({
-          ...workspace,
+          ...publicWorkspace(workspace),
           _count: {
             users: demoUsers.filter((user) => user.workspaceId === workspace.id).length,
             entities: demoEntities.filter((entity) => entity.workspaceId === workspace.id).length
@@ -216,12 +327,29 @@ app.patch('/api/workspaces/:id', authenticate, loadCurrentUser, requireAdmin, as
     if (typeof req.body.active !== 'boolean') return res.status(400).json({ message: 'État d’espace invalide.' });
     updates.active = req.body.active;
   }
+  for (const feature of workspaceFeatureKeys) {
+    if (req.body?.[feature] === undefined) continue;
+    if (typeof req.body[feature] !== 'boolean') return res.status(400).json({ message: `Le réglage ${feature} doit être un booléen.` });
+    updates[feature] = req.body[feature];
+  }
+  if (updates.sessionsEnabled === false) {
+    updates.qrAttendanceEnabled = false;
+    updates.automaticAbsencesEnabled = false;
+    updates.recurringSessionsEnabled = false;
+  }
   if (!Object.keys(updates).length) return res.status(400).json({ message: 'Aucune modification fournie.' });
   try {
     const workspace = database
       ? await database.workspace.findUnique({ where: { id } })
       : demoWorkspaces.find((candidate) => candidate.id === id);
     if (!workspace) return res.status(404).json({ message: 'Espace introuvable.' });
+    const sessionsEnabled = updates.sessionsEnabled ?? workspace.sessionsEnabled !== false;
+    const qrAttendanceEnabled = updates.qrAttendanceEnabled ?? workspace.qrAttendanceEnabled !== false;
+    const automaticAbsencesEnabled = updates.automaticAbsencesEnabled ?? workspace.automaticAbsencesEnabled !== false;
+    const recurringSessionsEnabled = updates.recurringSessionsEnabled ?? workspace.recurringSessionsEnabled !== false;
+    if (!sessionsEnabled && (qrAttendanceEnabled || automaticAbsencesEnabled || recurringSessionsEnabled)) {
+      return res.status(400).json({ message: 'Le pointage QR, les absences automatiques et les récurrences nécessitent les séances planifiées.' });
+    }
     if (updates.active === false) {
       const users = database
         ? await database.user.count({ where: { workspaceId: id, role: 'user' } })
@@ -270,7 +398,7 @@ app.get('/api/entities', authenticate, loadCurrentUser, validateWorkspaceSelecti
       ? await database.entity.findMany({ where, include: { group: true, workspace: true }, orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }] })
       : demoEntities.filter((entity) => entity.active && matchesWorkspaceScope(req, entity) && (!where.entityType || entity.entityType === where.entityType))
         .map((entity) => ({ ...entity, workspace: demoWorkspaces.find((workspace) => workspace.id === entity.workspaceId) || null }));
-    return res.json(entities.map((entity) => ({
+    return res.json(entities.map((entity) => publicEntity({
       ...entity,
       groupName: entity.group?.name || entity.groupName || null
     })));
@@ -428,7 +556,7 @@ app.post('/api/entities', authenticate, loadCurrentUser, validateWorkspaceSelect
     }
     const entity = database ? await database.entity.create({ data: values }) : { id: nextEntityId++, ...values };
     if (!database) demoEntities.push(entity);
-    return res.status(201).json(entity);
+    return res.status(201).json(publicEntity(entity));
   } catch (error) {
     return res.status(400).json({ message: 'Impossible de créer cette entité. Vérifiez les données saisies.', detail: error.message });
   }
@@ -498,7 +626,7 @@ app.patch('/api/entities/:id', authenticate, loadCurrentUser, validateWorkspaceS
       } else if (groupIdProvided) {
         updates.groupName = null;
       }
-      return res.json(await database.entity.update({ where: { id }, data: updates, include: { group: true, workspace: true } }));
+      return res.json(publicEntity(await database.entity.update({ where: { id }, data: updates, include: { group: true, workspace: true } })));
     }
     const filter = workspaceFilter(req);
     const entity = demoEntities.find((candidate) => candidate.id === id && candidate.active &&
@@ -526,7 +654,7 @@ app.patch('/api/entities/:id', authenticate, loadCurrentUser, validateWorkspaceS
       updates.groupName = null;
     }
     Object.assign(entity, updates);
-    return res.json(entity);
+    return res.json(publicEntity(entity));
   } catch (error) {
     return res.status(400).json({ message: 'Impossible de modifier cette entité.', detail: error.message });
   }
@@ -561,9 +689,63 @@ app.get('/api/entities/:id', authenticate, loadCurrentUser, validateWorkspaceSel
       : demoEntities.find((candidate) => candidate.id === id &&
         (!Object.keys(workspaceFilter(req)).length || candidate.workspaceId === workspaceFilter(req).workspaceId));
     if (!entity) return res.status(404).json({ message: 'Entité introuvable.' });
-    return res.json({ ...entity, groupName: entity.group?.name || entity.groupName || null });
+    return res.json(publicEntity({ ...entity, groupName: entity.group?.name || entity.groupName || null }));
   } catch (error) {
     return res.status(500).json({ message: 'Impossible de charger cette entité.', detail: error.message });
+  }
+});
+
+app.get('/api/entities/:id/badge', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
+  try {
+    if (database) {
+      const entity = await database.entity.findFirst({ where: { id, active: true, ...workspaceFilter(req) } });
+      if (!entity) return res.status(404).json({ message: 'Fiche active introuvable.' });
+      if (!await assertWorkspaceFeature(req, res, 'qrAttendanceEnabled', entity.workspaceId)) return;
+      const token = entity.badgeToken || newBadgeToken();
+      const updated = entity.badgeToken
+        ? entity
+        : await database.entity.update({ where: { id }, data: { badgeToken: token } });
+      return res.json({ entityId: id, badgeToken: updated.badgeToken });
+    }
+    const filter = workspaceFilter(req);
+    const entity = demoEntities.find((candidate) => candidate.id === id && candidate.active &&
+      (!Object.hasOwn(filter, 'workspaceId') || candidate.workspaceId === filter.workspaceId));
+    if (!entity) return res.status(404).json({ message: 'Fiche active introuvable.' });
+    if (!await assertWorkspaceFeature(req, res, 'qrAttendanceEnabled', entity.workspaceId)) return;
+    entity.badgeToken ||= newBadgeToken();
+    return res.json({ entityId: id, badgeToken: entity.badgeToken });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de générer le badge QR.', detail: error.message });
+  }
+});
+
+app.post('/api/entities/:id/badge/rotate', authenticate, loadCurrentUser, validateWorkspaceSelection, requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant invalide.' });
+  try {
+    if (database) {
+      const owner = await database.entity.findFirst({ where: { id, active: true, ...workspaceFilter(req) }, select: { workspaceId: true } });
+      if (!owner) return res.status(404).json({ message: 'Fiche active introuvable.' });
+      if (!await assertWorkspaceFeature(req, res, 'qrAttendanceEnabled', owner.workspaceId)) return;
+      const result = await database.entity.updateMany({
+        where: { id, active: true, ...workspaceFilter(req) },
+        data: { badgeToken: newBadgeToken() }
+      });
+      if (!result.count) return res.status(404).json({ message: 'Fiche active introuvable.' });
+      const entity = await database.entity.findUnique({ where: { id }, select: { badgeToken: true } });
+      return res.json({ entityId: id, badgeToken: entity.badgeToken });
+    }
+    const filter = workspaceFilter(req);
+    const entity = demoEntities.find((candidate) => candidate.id === id && candidate.active &&
+      (!Object.hasOwn(filter, 'workspaceId') || candidate.workspaceId === filter.workspaceId));
+    if (!entity) return res.status(404).json({ message: 'Fiche active introuvable.' });
+    if (!await assertWorkspaceFeature(req, res, 'qrAttendanceEnabled', entity.workspaceId)) return;
+    entity.badgeToken = newBadgeToken();
+    return res.json({ entityId: id, badgeToken: entity.badgeToken });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de renouveler le badge QR.', detail: error.message });
   }
 });
 
@@ -680,6 +862,387 @@ app.delete('/api/users/:id', authenticate, loadCurrentUser, requireAdmin, async 
   }
 });
 
+app.get('/api/attendance/sessions', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const from = getDay(req.query.from ?? req.query.date);
+  const to = getDay(req.query.to ?? req.query.date);
+  if (!from || !to || from > to || (dateTimeFor(to) - dateTimeFor(from)) / 86400000 > 62) {
+    return res.status(400).json({ message: 'Sélectionnez une période valide de 63 jours maximum.' });
+  }
+  try {
+    if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled')) return;
+    const scope = workspaceFilter(req);
+    const sessions = database
+      ? await database.attendanceSession.findMany({
+          where: {
+            sessionDate: { gte: dateTimeFor(from), lte: dateTimeFor(to) },
+            ...(Object.keys(scope).length ? { group: { is: scope } } : {})
+          },
+          include: { group: { include: { workspace: true } }, attendances: { select: { status: true } } },
+          orderBy: [{ startTime: 'asc' }, { id: 'asc' }]
+        })
+      : demoSessions.filter((session) => session.sessionDate >= from && session.sessionDate <= to && matchesWorkspaceScope(req, demoGroups.find((group) => group.id === session.groupId) || {}))
+        .map((session) => ({
+          ...session,
+          group: { ...demoGroups.find((group) => group.id === session.groupId), workspace: demoWorkspaces.find((workspace) => workspace.id === demoGroups.find((group) => group.id === session.groupId)?.workspaceId) || null },
+          attendances: [...demoAttendance.values()].filter((attendance) => attendance.sessionId === session.id)
+        }));
+    return res.json(sessions.map(sessionSummary));
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de charger les séances de présence.', detail: error.message });
+  }
+});
+
+app.post('/api/attendance/sessions', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const groupId = Number(req.body?.groupId);
+  const date = getDay(req.body?.date);
+  const startTime = typeof req.body?.startTime === 'string' ? req.body.startTime : '';
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const lateGraceMinutes = req.body?.lateGraceMinutes === undefined ? 10 : Number(req.body.lateGraceMinutes);
+  if (!Number.isInteger(groupId) || groupId < 1 || !date || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime) ||
+      !Number.isInteger(lateGraceMinutes) || lateGraceMinutes < 0 || lateGraceMinutes > 180 || title.length > 120) {
+    return res.status(400).json({ message: 'Groupe, date, heure et délai de tolérance valides requis.' });
+  }
+  try {
+    const group = database
+      ? await database.group.findFirst({ where: { id: groupId, active: true, ...workspaceFilter(req) }, include: { workspace: true } })
+      : demoGroups.find((candidate) => candidate.id === groupId && candidate.active && matchesWorkspaceScope(req, candidate));
+    if (!group) return res.status(404).json({ message: 'Groupe introuvable dans votre espace.' });
+    if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', group.workspaceId)) return;
+    const sessionTitle = title || group.name;
+    const data = {
+      groupId,
+      sessionDate: dateTimeFor(date),
+      title: sessionTitle,
+      startTime,
+      lateGraceMinutes,
+      status: 'scheduled',
+      createdBy: req.user.id
+    };
+    if (database) {
+      const session = await database.attendanceSession.create({
+        data,
+        include: { group: { include: { workspace: true } }, attendances: true }
+      });
+      return res.status(201).json(sessionSummary(session));
+    }
+    if (demoSessions.some((session) => session.groupId === groupId && session.sessionDate === date)) {
+      return res.status(409).json({ message: 'Une séance existe déjà pour ce groupe à cette date.' });
+    }
+    const session = {
+      id: nextSessionId++,
+      ...data,
+      sessionDate: date,
+      openedAt: null,
+      closedAt: null,
+      group: { ...group, workspace: demoWorkspaces.find((workspace) => workspace.id === group.workspaceId) || null },
+      attendances: []
+    };
+    demoSessions.push(session);
+    return res.status(201).json(sessionSummary(session));
+  } catch (error) {
+    if (error.code === 'P2002') return res.status(409).json({ message: 'Une séance existe déjà pour ce groupe à cette date.' });
+    return res.status(500).json({ message: 'Impossible de planifier cette séance.', detail: error.message });
+  }
+});
+
+app.post('/api/attendance/schedules', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const groupId = Number(req.body?.groupId);
+  const from = getDay(req.body?.from);
+  const to = getDay(req.body?.to);
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const startTime = typeof req.body?.startTime === 'string' ? req.body.startTime : '';
+  const lateGraceMinutes = req.body?.lateGraceMinutes === undefined ? 10 : Number(req.body.lateGraceMinutes);
+  const weekdays = req.body?.weekdays;
+  if (!Number.isInteger(groupId) || groupId < 1 || !from || !to || from > to ||
+      (dateTimeFor(to) - dateTimeFor(from)) / 86400000 > 179 ||
+      !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(startTime) ||
+      !Number.isInteger(lateGraceMinutes) || lateGraceMinutes < 0 || lateGraceMinutes > 180 ||
+      title.length > 120 || !Array.isArray(weekdays) || !weekdays.length ||
+      weekdays.some((day) => !Number.isInteger(day) || day < 0 || day > 6) ||
+      new Set(weekdays).size !== weekdays.length) {
+    return res.status(400).json({ message: 'Groupe, période (180 jours maximum), jours de semaine, heure et tolérance valides requis.' });
+  }
+  try {
+    const group = database
+      ? await database.group.findFirst({ where: { id: groupId, active: true, ...workspaceFilter(req) }, include: { workspace: true } })
+      : demoGroups.find((candidate) => candidate.id === groupId && candidate.active && matchesWorkspaceScope(req, candidate));
+    if (!group) return res.status(404).json({ message: 'Groupe introuvable dans votre espace.' });
+    if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', group.workspaceId) ||
+        !await assertWorkspaceFeature(req, res, 'recurringSessionsEnabled', group.workspaceId)) return;
+    const dates = [];
+    for (const cursor = dateTimeFor(from); cursor <= dateTimeFor(to); cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+      if (weekdays.includes(cursor.getUTCDay())) dates.push(cursor.toISOString().slice(0, 10));
+    }
+    if (!dates.length) return res.status(400).json({ message: 'Aucun jour de la période ne correspond aux jours sélectionnés.' });
+    const scheduleTitle = title || group.name;
+    const scheduleData = {
+      groupId,
+      workspaceId: group.workspaceId,
+      title: scheduleTitle,
+      startTime,
+      lateGraceMinutes,
+      weekdays: [...weekdays].sort((a, b) => a - b).join(','),
+      validFrom: dateTimeFor(from),
+      validUntil: dateTimeFor(to),
+      active: true,
+      createdBy: req.user.id
+    };
+    if (database) {
+      const result = await database.$transaction(async (transaction) => {
+        const schedule = await transaction.attendanceSchedule.create({ data: scheduleData });
+        const created = await transaction.attendanceSession.createMany({
+          data: dates.map((date) => ({
+            groupId,
+            sessionDate: dateTimeFor(date),
+            title: scheduleTitle,
+            startTime,
+            lateGraceMinutes,
+            status: 'scheduled',
+            createdBy: req.user.id,
+            scheduleId: schedule.id
+          })),
+          skipDuplicates: true
+        });
+        return { schedule, createdSessions: created.count };
+      });
+      return res.status(201).json({
+        ...result,
+        skippedSessions: dates.length - result.createdSessions,
+        totalDates: dates.length
+      });
+    }
+    const schedule = { id: nextScheduleId++, ...scheduleData, validFrom: from, validUntil: to };
+    demoSchedules.push(schedule);
+    let createdSessions = 0;
+    for (const date of dates) {
+      if (demoSessions.some((session) => session.groupId === groupId && session.sessionDate === date)) continue;
+      demoSessions.push({
+        id: nextSessionId++,
+        groupId,
+        sessionDate: date,
+        title: scheduleTitle,
+        startTime,
+        lateGraceMinutes,
+        status: 'scheduled',
+        openedAt: null,
+        closedAt: null,
+        createdBy: req.user.id,
+        scheduleId: schedule.id,
+        group: { ...group, workspace: demoWorkspaces.find((workspace) => workspace.id === group.workspaceId) || null },
+        attendances: []
+      });
+      createdSessions += 1;
+    }
+    return res.status(201).json({ schedule, createdSessions, skippedSessions: dates.length - createdSessions, totalDates: dates.length });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de créer cette planification récurrente.', detail: error.message });
+  }
+});
+
+app.post('/api/attendance/sessions/:id/open', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant de séance invalide.' });
+  try {
+    const scope = workspaceFilter(req);
+    if (database) {
+      const session = await database.attendanceSession.findFirst({
+        where: { id, ...(Object.keys(scope).length ? { group: { is: scope } } : {}) },
+        include: { group: { include: { workspace: true } }, attendances: { select: { status: true } } }
+      });
+      if (!session) return res.status(404).json({ message: 'Séance introuvable dans votre espace.' });
+      if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', session.group.workspaceId)) return;
+      if (session.status === 'closed') return res.status(409).json({ message: 'Une séance clôturée ne peut pas être rouverte.' });
+      const opened = session.status === 'open' ? session : await database.attendanceSession.update({
+        where: { id },
+        data: { status: 'open', openedAt: new Date() },
+        include: { group: { include: { workspace: true } }, attendances: { select: { status: true } } }
+      });
+      return res.json(sessionSummary(opened));
+    }
+    const session = demoSessions.find((candidate) => candidate.id === id &&
+      matchesWorkspaceScope(req, demoGroups.find((group) => group.id === candidate.groupId) || {}));
+    if (!session) return res.status(404).json({ message: 'Séance introuvable dans votre espace.' });
+    if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', demoGroups.find((group) => group.id === session.groupId)?.workspaceId)) return;
+    if (session.status === 'closed') return res.status(409).json({ message: 'Une séance clôturée ne peut pas être rouverte.' });
+    session.status = 'open';
+    session.openedAt ||= new Date();
+    return res.json(sessionSummary(session));
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible d’ouvrir cette séance.', detail: error.message });
+  }
+});
+
+app.post('/api/attendance/sessions/:id/close', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ message: 'Identifiant de séance invalide.' });
+  try {
+    const scope = workspaceFilter(req);
+    if (database) {
+      const session = await database.attendanceSession.findFirst({
+        where: { id, ...(Object.keys(scope).length ? { group: { is: scope } } : {}) },
+        include: { group: true }
+      });
+      if (!session) return res.status(404).json({ message: 'Séance introuvable dans votre espace.' });
+      if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', session.group.workspaceId)) return;
+      if (session.status !== 'open') return res.status(409).json({ message: 'Seule une séance ouverte peut être clôturée.' });
+      const workspace = await findWorkspace(session.group.workspaceId, false);
+      const automaticAbsencesEnabled = workspace?.automaticAbsencesEnabled !== false;
+      const result = await database.$transaction(async (transaction) => {
+        const closed = await transaction.attendanceSession.updateMany({
+          where: { id, status: 'open' },
+          data: { status: 'closed', closedAt: new Date() }
+        });
+        if (!closed.count) return { closed: false, absences: 0 };
+        if (automaticAbsencesEnabled) {
+          const roster = await transaction.entity.findMany({
+          where: { active: true, groupId: session.groupId },
+          select: { id: true }
+          });
+          const existing = roster.length ? await transaction.attendance.findMany({
+            where: { attendanceDate: session.sessionDate, entityId: { in: roster.map((entity) => entity.id) } },
+            select: { entityId: true }
+          }) : [];
+          const marked = new Set(existing.map((record) => record.entityId));
+          const missing = roster.filter((entity) => !marked.has(entity.id));
+          if (missing.length) {
+            await transaction.attendance.createMany({
+              data: missing.map((entity) => ({
+                entityId: entity.id,
+                attendanceDate: session.sessionDate,
+                status: 'absent',
+                source: 'automatic',
+                sessionId: id
+              })),
+              skipDuplicates: true
+            });
+          }
+          return { closed: true, absences: missing.length };
+        }
+        return { closed: true, absences: 0 };
+      });
+      if (!result.closed) return res.status(409).json({ message: 'Cette séance a déjà été clôturée.' });
+      const closed = await database.attendanceSession.findUnique({
+        where: { id },
+        include: { group: { include: { workspace: true } }, attendances: { select: { status: true } } }
+      });
+      return res.json({ ...sessionSummary(closed), automaticAbsences: result.absences });
+    }
+    const session = demoSessions.find((candidate) => candidate.id === id &&
+      matchesWorkspaceScope(req, demoGroups.find((group) => group.id === candidate.groupId) || {}));
+    if (!session) return res.status(404).json({ message: 'Séance introuvable dans votre espace.' });
+    const workspaceId = demoGroups.find((group) => group.id === session.groupId)?.workspaceId;
+    if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', workspaceId)) return;
+    if (session.status !== 'open') return res.status(409).json({ message: 'Seule une séance ouverte peut être clôturée.' });
+    const roster = demoEntities.filter((entity) => entity.active && entity.groupId === session.groupId);
+    let automaticAbsences = 0;
+    for (const entity of demoWorkspaces.find((workspace) => workspace.id === workspaceId)?.automaticAbsencesEnabled === false ? [] : roster) {
+      const key = `${entity.id}:${session.sessionDate}`;
+      if (demoAttendance.has(key)) continue;
+      demoAttendance.set(key, {
+        id: Date.now() + automaticAbsences,
+        entityId: entity.id,
+        date: session.sessionDate,
+        status: 'absent',
+        note: '',
+        source: 'automatic',
+        sessionId: id
+      });
+      automaticAbsences += 1;
+    }
+    session.status = 'closed';
+    session.closedAt = new Date();
+    session.attendances = [...demoAttendance.values()].filter((attendance) => attendance.sessionId === id);
+    return res.json({ ...sessionSummary(session), automaticAbsences });
+  } catch (error) {
+    return res.status(500).json({ message: 'Impossible de clôturer cette séance.', detail: error.message });
+  }
+});
+
+app.post('/api/attendance/scan', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
+  const sessionId = Number(req.body?.sessionId);
+  const badgeToken = typeof req.body?.badgeToken === 'string' ? req.body.badgeToken.trim() : '';
+  if (!Number.isInteger(sessionId) || sessionId < 1 || badgeToken.length < 20 || badgeToken.length > 64) {
+    return res.status(400).json({ message: 'Séance et badge QR valides requis.' });
+  }
+  try {
+    const scope = workspaceFilter(req);
+    const session = database
+      ? await database.attendanceSession.findFirst({
+          where: { id: sessionId, status: 'open', ...(Object.keys(scope).length ? { group: { is: scope } } : {}) },
+          include: { group: true }
+        })
+      : demoSessions.find((candidate) => candidate.id === sessionId && candidate.status === 'open' &&
+        matchesWorkspaceScope(req, demoGroups.find((group) => group.id === candidate.groupId) || {}));
+    if (!session) return res.status(404).json({ message: 'Séance ouverte introuvable dans votre espace.' });
+    const sessionWorkspaceId = database ? session.group.workspaceId : demoGroups.find((group) => group.id === session.groupId)?.workspaceId;
+    if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', sessionWorkspaceId) ||
+        !await assertWorkspaceFeature(req, res, 'qrAttendanceEnabled', sessionWorkspaceId)) return;
+    const date = sessionDateString(session);
+    const entity = database
+      ? await database.entity.findFirst({ where: { badgeToken, active: true, groupId: session.groupId, ...scope } })
+      : demoEntities.find((candidate) => candidate.badgeToken === badgeToken && candidate.active &&
+        candidate.groupId === session.groupId && matchesWorkspaceScope(req, candidate));
+    if (!entity) return res.status(404).json({ message: 'Badge inconnu ou personne non inscrite dans ce groupe.' });
+    const now = new Date();
+    const current = currentAttendanceTime();
+    if (date !== current.date) return res.status(409).json({ message: 'Le pointage QR est disponible uniquement à la date de la séance.' });
+    const [startHour, startMinute] = session.startTime.split(':').map(Number);
+    const startMinutes = startHour * 60 + startMinute;
+    if (current.minutes < startMinutes) return res.status(409).json({ message: 'La séance n’a pas encore commencé.' });
+    const status = current.minutes > startMinutes + session.lateGraceMinutes ? 'late' : 'present';
+    if (database) {
+      const attendanceDate = dateTimeFor(date);
+      const existing = await database.attendance.findUnique({
+        where: { entityId_attendanceDate: { entityId: entity.id, attendanceDate } }
+      });
+      if (existing) return res.status(409).json({ message: 'Cette personne possède déjà un pointage pour cette date.' });
+      const attendance = await database.attendance.create({
+        data: {
+          entityId: entity.id,
+          attendanceDate,
+          status,
+          source: 'qr',
+          checkInAt: now,
+          sessionId,
+          recordedBy: req.user.id
+        }
+      });
+      return res.status(201).json({
+        ok: true,
+        attendanceId: attendance.id,
+        entity: { id: entity.id, firstName: entity.firstName, lastName: entity.lastName },
+        status,
+        checkInAt: attendance.checkInAt
+      });
+    }
+    const key = `${entity.id}:${date}`;
+    if (demoAttendance.has(key)) return res.status(409).json({ message: 'Cette personne possède déjà un pointage pour cette date.' });
+    const attendance = {
+      id: Date.now(),
+      entityId: entity.id,
+      date,
+      status,
+      note: '',
+      source: 'qr',
+      checkInAt: now,
+      sessionId,
+      recordedBy: req.user.id
+    };
+    demoAttendance.set(key, attendance);
+    session.attendances = [...(session.attendances || []), attendance];
+    return res.status(201).json({
+      ok: true,
+      attendanceId: attendance.id,
+      entity: { id: entity.id, firstName: entity.firstName, lastName: entity.lastName },
+      status,
+      checkInAt: now
+    });
+  } catch (error) {
+    if (error.code === 'P2002') return res.status(409).json({ message: 'Cette personne possède déjà un pointage pour cette date.' });
+    return res.status(500).json({ message: 'Impossible d’enregistrer ce scan QR.', detail: error.message });
+  }
+});
+
 app.get('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
   const date = getDay(req.query.date);
   if (!date) return res.status(400).json({ message: 'La date doit respecter le format AAAA-MM-JJ.' });
@@ -691,21 +1254,33 @@ app.get('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSelec
       const attendanceDate = new Date(`${date}T00:00:00.000Z`);
       const entities = await database.entity.findMany({
         where: entityWhere,
-        include: { attendances: { where: { attendanceDate } }, group: true, workspace: true },
+        include: { attendances: { where: { attendanceDate }, include: { justification: true } }, group: true, workspace: true },
         orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }]
       });
       return res.json({ date, rows: entities.map(({ attendances, ...entity }) => {
         const attendance = attendances[0];
-        return { ...entity, groupName: entity.group?.name || entity.groupName || null, status: attendance?.status || null, note: attendance?.note || '', attendanceId: attendance?.id || null, recordedAt: attendance?.updatedAt || null };
+        return publicEntity({
+          ...entity,
+          groupName: entity.group?.name || entity.groupName || null,
+          status: attendance?.status || null,
+          note: attendance?.note || '',
+          attendanceId: attendance?.id || null,
+          recordedAt: attendance?.updatedAt || null,
+          checkInAt: attendance?.checkInAt || null,
+          source: attendance?.source || null,
+          sessionId: attendance?.sessionId || null,
+          justification: attendance?.justification || null
+        });
       }) });
     }
     const rows = demoEntities.filter((entity) => entity.active && matchesWorkspaceScope(req, entity) &&
       (!entityWhere.entityType || entity.entityType === entityWhere.entityType))
-      .map((entity) => ({
+      .map((entity) => publicEntity({
         ...entity,
         group: demoGroups.find((group) => group.id === entity.groupId) || null,
         workspace: demoWorkspaces.find((workspace) => workspace.id === entity.workspaceId) || null,
-        ...(demoAttendance.get(`${entity.id}:${date}`) || { status: null, note: '', attendanceId: null })
+        ...(demoAttendance.get(`${entity.id}:${date}`) || { status: null, note: '', attendanceId: null }),
+        justification: demoJustifications.find((item) => item.attendanceId === demoAttendance.get(`${entity.id}:${date}`)?.id) || null
       }));
     return res.json({ date, rows });
   } catch (error) {
@@ -731,6 +1306,7 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, validateWorksp
     return res.status(400).json({ message: 'Les filtres ou la pagination sont invalides.' });
   }
   try {
+    if (!await assertWorkspaceFeature(req, res, 'reportsEnabled')) return;
     let rows;
     if (database) {
       const where = {
@@ -747,7 +1323,7 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, validateWorksp
         database.attendance.count({ where }),
         database.attendance.findMany({
         where,
-        include: { entity: { include: { workspace: true } } },
+        include: { entity: { include: { workspace: true } }, session: { select: { title: true } } },
         orderBy: [{ attendanceDate: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
         take: limit,
         skip: (page - 1) * limit
@@ -759,7 +1335,10 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, validateWorksp
         status: record.status,
         note: record.note || '',
         recordedAt: record.updatedAt,
-        entity: record.entity
+        checkInAt: record.checkInAt,
+        source: record.source,
+        sessionTitle: record.session?.title || '',
+        entity: publicEntity(record.entity)
       })) };
     } else {
       const matching = [...demoAttendance.values()].filter((record) => {
@@ -775,10 +1354,11 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, validateWorksp
         count: matching.length,
         items: matching.slice((page - 1) * limit, page * limit).map((record) => ({
           ...record,
-          entity: {
+          sessionTitle: demoSessions.find((session) => session.id === record.sessionId)?.title || '',
+          entity: publicEntity({
             ...demoEntities.find((candidate) => candidate.id === record.entityId),
             workspace: demoWorkspaces.find((workspace) => workspace.id === demoEntities.find((candidate) => candidate.id === record.entityId)?.workspaceId) || null
-          }
+          })
         }))
       };
     }
@@ -791,8 +1371,10 @@ app.get('/api/attendance/history', authenticate, loadCurrentUser, validateWorksp
 app.post('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSelection, async (req, res) => {
   const entityId = Number(req.body?.entityId);
   const date = getDay(req.body?.date);
+  const sessionId = req.body?.sessionId == null || req.body.sessionId === '' ? null : Number(req.body.sessionId);
   const { status, note } = req.body || {};
   if (!Number.isInteger(entityId) || entityId < 1 || !date || !attendanceStatuses.includes(status) ||
+      (sessionId !== null && (!Number.isInteger(sessionId) || sessionId < 1)) ||
       (note != null && (typeof note !== 'string' || note.length > 255))) {
     return res.status(400).json({ message: 'Entité, date ou statut de présence invalide.' });
   }
@@ -800,19 +1382,70 @@ app.post('/api/attendance', authenticate, loadCurrentUser, validateWorkspaceSele
     if (database) {
       const entity = await database.entity.findFirst({ where: { id: entityId, active: true, ...workspaceFilter(req) } });
       if (!entity) return res.status(404).json({ message: 'Entité introuvable ou inactive.' });
+      if (sessionId !== null) {
+        const session = await database.attendanceSession.findFirst({
+          where: { id: sessionId, sessionDate: dateTimeFor(date), groupId: entity.groupId },
+          include: { group: { select: { workspaceId: true } } }
+        });
+        if (!session) return res.status(409).json({ message: 'La séance ne correspond pas à cette personne ou à cette date.' });
+        if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', session.group.workspaceId)) return;
+      }
+      const checkInAt = status === 'present' || status === 'late' ? new Date() : null;
       const attendance = await database.attendance.upsert({
         where: { entityId_attendanceDate: { entityId, attendanceDate: new Date(`${date}T00:00:00.000Z`) } },
-        create: { entityId, attendanceDate: new Date(`${date}T00:00:00.000Z`), status, note: note?.trim() || null, recordedBy: req.user.id },
-        update: { status, note: note?.trim() || null, recordedBy: req.user.id }
+        create: {
+          entityId,
+          attendanceDate: dateTimeFor(date),
+          status,
+          note: note?.trim() || null,
+          source: 'manual',
+          checkInAt,
+          sessionId,
+          recordedBy: req.user.id
+        },
+        update: {
+          status,
+          note: note?.trim() || null,
+          source: 'manual',
+          checkInAt,
+          sessionId,
+          recordedBy: req.user.id
+        }
       });
-      return res.status(200).json({ ok: true, id: attendance.id, entityId, date, status, note: note?.trim() || '' });
+      return res.status(200).json({
+        ok: true,
+        id: attendance.id,
+        entityId,
+        date,
+        status,
+        note: note?.trim() || '',
+        checkInAt: attendance.checkInAt,
+        source: attendance.source
+      });
     }
     const scope = workspaceFilter(req);
     const entity = demoEntities.find((candidate) => candidate.id === entityId && candidate.active &&
       (!Object.keys(scope).length || candidate.workspaceId === scope.workspaceId));
     if (!entity) return res.status(404).json({ message: 'Entité introuvable ou inactive.' });
+    if (sessionId !== null) {
+      const session = demoSessions.find((candidate) => candidate.id === sessionId &&
+        candidate.sessionDate === date && candidate.groupId === entity.groupId);
+      if (!session) return res.status(409).json({ message: 'La séance ne correspond pas à cette personne ou à cette date.' });
+      if (!await assertWorkspaceFeature(req, res, 'sessionsEnabled', entity.workspaceId)) return;
+    }
     const key = `${entityId}:${date}`;
-    const attendance = { ...(demoAttendance.get(key) || {}), id: Date.now(), entityId, date, status, note: note?.trim() || '' };
+    const attendance = {
+      ...(demoAttendance.get(key) || {}),
+      id: Date.now(),
+      entityId,
+      date,
+      status,
+      note: note?.trim() || '',
+      source: 'manual',
+      checkInAt: status === 'present' || status === 'late' ? new Date() : null,
+      sessionId,
+      recordedBy: req.user.id
+    };
     demoAttendance.set(key, attendance);
     return res.status(200).json({ ok: true, ...attendance });
   } catch (error) {

@@ -30,50 +30,84 @@ enum AttendanceStatus {
   excused
 }
 
+enum AttendanceSessionStatus {
+  scheduled
+  open
+  closed
+}
+
+enum AttendanceSource {
+  manual
+  qr
+  automatic
+}
+
+enum JustificationStatus {
+  pending
+  approved
+  rejected
+}
+
 model User {
-  id                  Int          @id @default(autoincrement())
-  name                String       @db.VarChar(120)
-  email               String       @unique @db.VarChar(180)
-  passwordHash        String       @map("password_hash") @db.VarChar(255)
-  role                UserRole     @default(user)
-  workspaceId         Int?         @map("workspace_id")
-  createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamp(0)
-  updatedAt           DateTime     @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
-  recordedAttendances Attendance[] @relation("AttendanceRecorder")
-  workspace           Workspace?   @relation(fields: [workspaceId], references: [id], onDelete: SetNull, map: "fk_user_workspace")
+  id                      Int                       @id @default(autoincrement())
+  name                    String                    @db.VarChar(120)
+  email                   String                    @unique @db.VarChar(180)
+  passwordHash            String                    @map("password_hash") @db.VarChar(255)
+  role                    UserRole                  @default(user)
+  workspaceId             Int?                      @map("workspace_id")
+  createdAt               DateTime                  @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt               DateTime                  @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
+  recordedAttendances     Attendance[]              @relation("AttendanceRecorder")
+  createdSessions         AttendanceSession[]       @relation("AttendanceSessionCreator")
+  createdSchedules        AttendanceSchedule[]
+  submittedJustifications AttendanceJustification[] @relation("JustificationSubmitter")
+  reviewedJustifications  AttendanceJustification[] @relation("JustificationReviewer")
+  attendanceNotifications AttendanceNotification[]
+  workspace               Workspace?                @relation(fields: [workspaceId], references: [id], onDelete: SetNull, map: "fk_user_workspace")
 
   @@map("users")
 }
 
 model Group {
-  id          Int        @id @default(autoincrement())
-  code        String     @unique @db.VarChar(120)
-  name        String     @db.VarChar(120)
-  entityType  EntityType @map("entity_type")
-  academicYear String?   @map("academic_year") @db.VarChar(20)
-  description String?    @db.VarChar(255)
-  workspaceId Int        @map("workspace_id")
-  active      Boolean    @default(true)
-  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamp(0)
-  updatedAt   DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
-  entities    Entity[]
-  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Restrict, map: "fk_group_workspace")
+  id           Int                  @id @default(autoincrement())
+  code         String               @unique @db.VarChar(120)
+  name         String               @db.VarChar(120)
+  entityType   EntityType           @map("entity_type")
+  academicYear String?              @map("academic_year") @db.VarChar(20)
+  description  String?              @db.VarChar(255)
+  workspaceId  Int                  @map("workspace_id")
+  active       Boolean              @default(true)
+  createdAt    DateTime             @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt    DateTime             @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
+  entities     Entity[]
+  sessions     AttendanceSession[]
+  schedules    AttendanceSchedule[]
+  workspace    Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Restrict, map: "fk_group_workspace")
 
   @@index([workspaceId, entityType, active])
   @@map("groups")
 }
 
 model Workspace {
-  id        Int           @id @default(autoincrement())
-  code      String        @unique @db.VarChar(80)
-  name      String        @db.VarChar(120)
-  type      WorkspaceType
-  active    Boolean       @default(true)
-  createdAt DateTime      @default(now()) @map("created_at") @db.Timestamp(0)
-  updatedAt DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
-  users     User[]
-  groups    Group[]
-  entities  Entity[]
+  id                       Int                      @id @default(autoincrement())
+  code                     String                   @unique @db.VarChar(80)
+  name                     String                   @db.VarChar(120)
+  type                     WorkspaceType
+  active                   Boolean                  @default(true)
+  sessionsEnabled          Boolean                  @default(true) @map("sessions_enabled")
+  qrAttendanceEnabled      Boolean                  @default(true) @map("qr_attendance_enabled")
+  automaticAbsencesEnabled Boolean                  @default(true) @map("automatic_absences_enabled")
+  reportsEnabled           Boolean                  @default(true) @map("reports_enabled")
+  justificationsEnabled    Boolean                  @default(true) @map("justifications_enabled")
+  attendanceAlertsEnabled  Boolean                  @default(true) @map("attendance_alerts_enabled")
+  recurringSessionsEnabled Boolean                  @default(true) @map("recurring_sessions_enabled")
+  createdAt                DateTime                 @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt                DateTime                 @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
+  users                    User[]
+  groups                   Group[]
+  entities                 Entity[]
+  attendanceNotifications  AttendanceNotification[]
+  sessionSchedules         AttendanceSchedule[]
 
   @@index([type, active])
   @@map("workspaces")
@@ -86,6 +120,7 @@ model Entity {
   entityType  EntityType   @map("entity_type")
   groupName   String?      @map("group_name") @db.VarChar(150)
   email       String?      @db.VarChar(180)
+  badgeToken  String?      @unique @map("badge_token") @db.VarChar(64)
   groupId     Int?         @map("group_id")
   workspaceId Int          @map("workspace_id")
   active      Boolean      @default(true)
@@ -101,18 +136,110 @@ model Entity {
 }
 
 model Attendance {
-  id             Int              @id @default(autoincrement())
-  entityId       Int              @map("entity_id")
-  attendanceDate DateTime         @map("attendance_date") @db.Date
+  id             Int                      @id @default(autoincrement())
+  entityId       Int                      @map("entity_id")
+  attendanceDate DateTime                 @map("attendance_date") @db.Date
   status         AttendanceStatus
-  note           String?          @db.VarChar(255)
-  recordedBy     Int?             @map("recorded_by")
-  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamp(0)
-  updatedAt      DateTime         @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
-  entity         Entity           @relation(fields: [entityId], references: [id], onDelete: Cascade, map: "fk_attendance_entity")
-  recorder       User?            @relation("AttendanceRecorder", fields: [recordedBy], references: [id], onDelete: SetNull, map: "fk_attendance_user")
+  note           String?                  @db.VarChar(255)
+  source         AttendanceSource         @default(manual)
+  checkInAt      DateTime?                @map("check_in_at") @db.Timestamp(0)
+  sessionId      Int?                     @map("session_id")
+  recordedBy     Int?                     @map("recorded_by")
+  createdAt      DateTime                 @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt      DateTime                 @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
+  entity         Entity                   @relation(fields: [entityId], references: [id], onDelete: Cascade, map: "fk_attendance_entity")
+  session        AttendanceSession?       @relation(fields: [sessionId], references: [id], onDelete: SetNull, map: "fk_attendance_session")
+  recorder       User?                    @relation("AttendanceRecorder", fields: [recordedBy], references: [id], onDelete: SetNull, map: "fk_attendance_user")
+  justification  AttendanceJustification?
+  notifications  AttendanceNotification[]
 
   @@unique([entityId, attendanceDate], map: "unique_entity_date")
   @@index([attendanceDate])
+  @@index([sessionId])
   @@map("attendance")
+}
+
+model AttendanceJustification {
+  id           Int                 @id @default(autoincrement())
+  attendanceId Int                 @unique @map("attendance_id")
+  submittedBy  Int?                @map("submitted_by")
+  reason       String              @db.VarChar(500)
+  status       JustificationStatus @default(pending)
+  reviewedBy   Int?                @map("reviewed_by")
+  reviewedAt   DateTime?           @map("reviewed_at") @db.Timestamp(0)
+  reviewNote   String?             @map("review_note") @db.VarChar(255)
+  createdAt    DateTime            @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt    DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
+  attendance   Attendance          @relation(fields: [attendanceId], references: [id], onDelete: Cascade, map: "fk_justification_attendance")
+  submitter    User?               @relation("JustificationSubmitter", fields: [submittedBy], references: [id], onDelete: SetNull, map: "fk_justification_submitter")
+  reviewer     User?               @relation("JustificationReviewer", fields: [reviewedBy], references: [id], onDelete: SetNull, map: "fk_justification_reviewer")
+
+  @@index([status, createdAt])
+  @@map("attendance_justifications")
+}
+
+model AttendanceNotification {
+  id           Int        @id @default(autoincrement())
+  recipientId  Int        @map("recipient_id")
+  workspaceId  Int        @map("workspace_id")
+  attendanceId Int        @map("attendance_id")
+  title        String     @db.VarChar(120)
+  message      String     @db.VarChar(255)
+  readAt       DateTime?  @map("read_at") @db.Timestamp(0)
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamp(0)
+  recipient    User       @relation(fields: [recipientId], references: [id], onDelete: Cascade, map: "fk_attendance_notification_user")
+  workspace    Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "fk_attendance_notification_workspace")
+  attendance   Attendance @relation(fields: [attendanceId], references: [id], onDelete: Cascade, map: "fk_attendance_notification_record")
+
+  @@index([recipientId, readAt, createdAt])
+  @@index([workspaceId, createdAt])
+  @@map("attendance_notifications")
+}
+
+model AttendanceSchedule {
+  id               Int                 @id @default(autoincrement())
+  groupId          Int                 @map("group_id")
+  title            String              @db.VarChar(120)
+  startTime        String              @map("start_time") @db.VarChar(5)
+  lateGraceMinutes Int                 @default(10) @map("late_grace_minutes")
+  weekdays         String              @db.VarChar(20)
+  validFrom        DateTime            @map("valid_from") @db.Date
+  validUntil       DateTime            @map("valid_until") @db.Date
+  active           Boolean             @default(true)
+  createdBy        Int?                @map("created_by")
+  createdAt        DateTime            @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt        DateTime            @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
+  workspaceId      Int                 @map("workspace_id")
+  group            Group               @relation(fields: [groupId], references: [id], onDelete: Cascade, map: "fk_attendance_schedule_group")
+  workspace        Workspace           @relation(fields: [workspaceId], references: [id], onDelete: Cascade, map: "fk_attendance_schedule_workspace")
+  creator          User?               @relation(fields: [createdBy], references: [id], onDelete: SetNull, map: "fk_attendance_schedule_user")
+  sessions         AttendanceSession[]
+
+  @@index([workspaceId, active, validFrom, validUntil])
+  @@map("attendance_schedules")
+}
+
+model AttendanceSession {
+  id               Int                     @id @default(autoincrement())
+  groupId          Int                     @map("group_id")
+  sessionDate      DateTime                @map("session_date") @db.Date
+  title            String                  @db.VarChar(120)
+  startTime        String                  @map("start_time") @db.VarChar(5)
+  lateGraceMinutes Int                     @default(10) @map("late_grace_minutes")
+  status           AttendanceSessionStatus @default(scheduled)
+  openedAt         DateTime?               @map("opened_at") @db.Timestamp(0)
+  closedAt         DateTime?               @map("closed_at") @db.Timestamp(0)
+  createdBy        Int?                    @map("created_by")
+  scheduleId       Int?                    @map("schedule_id")
+  createdAt        DateTime                @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt        DateTime                @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
+  group            Group                   @relation(fields: [groupId], references: [id], onDelete: Restrict, map: "fk_attendance_session_group")
+  creator          User?                   @relation("AttendanceSessionCreator", fields: [createdBy], references: [id], onDelete: SetNull, map: "fk_attendance_session_user")
+  schedule         AttendanceSchedule?     @relation(fields: [scheduleId], references: [id], onDelete: SetNull, map: "fk_attendance_session_schedule")
+  attendances      Attendance[]
+
+  @@unique([groupId, sessionDate], map: "unique_group_session_date")
+  @@index([sessionDate, status])
+  @@index([scheduleId])
+  @@map("attendance_sessions")
 }

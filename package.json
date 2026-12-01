@@ -13,14 +13,16 @@
     "db:seed": "prisma db seed"
   },
   "dependencies": {
+    "@prisma/client": "^6.19.0",
     "@vitejs/plugin-react": "latest",
     "bcryptjs": "latest",
     "concurrently": "latest",
     "cors": "latest",
     "dotenv": "latest",
     "express": "latest",
+    "html5-qrcode": "^2.3.8",
     "jsonwebtoken": "latest",
-    "@prisma/client": "^6.19.0",
+    "qrcode": "^1.5.4",
     "react": "latest",
     "react-dom": "latest",
     "vite": "latest"

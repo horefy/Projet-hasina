@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import bcrypt from 'bcryptjs';
+import { randomBytes } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 
 const prisma = new PrismaClient();
@@ -119,19 +120,41 @@ async function seed() {
         });
     groups.set(`${group.entityType}:${group.name}`, group);
   }
-  for (const [entityType, workspace] of [['student', schoolWorkspace], ['staff', schoolWorkspace], ['training', trainingWorkspace]]) {
-    await prisma.group.updateMany({ where: { workspaceId: null, entityType }, data: { workspaceId: workspace.id } });
-    await prisma.entity.updateMany({ where: { workspaceId: null, entityType }, data: { workspaceId: workspace.id } });
-  }
-
   const entities = [];
   for (const data of demoEntities) {
     const group = groups.get(`${data.entityType}:${data.groupName}`);
     const existing = await prisma.entity.findFirst({ where: { email: data.email } });
     const entity = existing
-      ? await prisma.entity.update({ where: { id: existing.id }, data: { ...data, groupId: group.id, workspaceId: group.workspaceId, active: true } })
-      : await prisma.entity.create({ data: { ...data, groupId: group.id, workspaceId: group.workspaceId } });
+      ? await prisma.entity.update({
+          where: { id: existing.id },
+          data: { ...data, groupId: group.id, workspaceId: group.workspaceId, active: true, ...(existing.badgeToken ? {} : { badgeToken: randomBytes(24).toString('base64url') }) }
+        })
+      : await prisma.entity.create({
+          data: { ...data, groupId: group.id, workspaceId: group.workspaceId, badgeToken: randomBytes(24).toString('base64url') }
+        });
     entities.push(entity);
+  }
+
+  const sessionDate = dayAtOffset(0);
+  const sessions = new Map();
+  for (const group of groups.values()) {
+    let session = await prisma.attendanceSession.findUnique({
+      where: { groupId_sessionDate: { groupId: group.id, sessionDate } }
+    });
+    if (!session) {
+      session = await prisma.attendanceSession.create({
+        data: {
+          groupId: group.id,
+          sessionDate,
+          title: group.name,
+          startTime: '08:00',
+          lateGraceMinutes: 10,
+          status: 'scheduled',
+          createdBy: admin.id
+        }
+      });
+    }
+    sessions.set(group.id, session);
   }
 
   let attendanceCount = 0;
@@ -141,6 +164,10 @@ async function seed() {
       if ((entityIndex + dayOffset * 2) % 11 === 0) continue;
 
       const status = statuses[(entityIndex * 3 + dayOffset) % statuses.length];
+      const session = dayOffset === 0 ? sessions.get(entities[entityIndex].groupId) : null;
+      const checkInAt = status === 'present' || status === 'late'
+        ? new Date(`${attendanceDate.toISOString().slice(0, 10)}T${status === 'late' ? '08:25' : '08:05'}:00.000Z`)
+        : null;
       await prisma.attendance.upsert({
         where: {
           entityId_attendanceDate: {
@@ -151,6 +178,9 @@ async function seed() {
         update: {
           status,
           note: status === 'late' ? 'Arrivée après l’heure prévue' : null,
+          source: 'manual',
+          checkInAt,
+          sessionId: session?.id || null,
           recordedBy: admin.id
         },
         create: {
@@ -158,6 +188,9 @@ async function seed() {
           attendanceDate,
           status,
           note: status === 'late' ? 'Arrivée après l’heure prévue' : null,
+          source: 'manual',
+          checkInAt,
+          sessionId: session?.id || null,
           recordedBy: admin.id
         }
       });
@@ -165,7 +198,7 @@ async function seed() {
     }
   }
 
-  console.log(`Seed terminé : ${workspaceDefinitions.length} espaces, ${entities.length} entités, 2 comptes et ${attendanceCount} pointages sur 7 jours.`);
+  console.log(`Seed terminé : ${workspaceDefinitions.length} espaces, ${entities.length} entités, ${sessions.size} séances et ${attendanceCount} pointages sur 7 jours.`);
   console.log(`Compte utilisateur démo : ${demoUserEmail} / DEMO_USER_PASSWORD.`);
 }
 
